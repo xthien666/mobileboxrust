@@ -393,6 +393,38 @@ async fn route_phone_apps(State(st): State<AppState>) -> Json<serde_json::Value>
     Json(serde_json::json!({ "apps": apps }))
 }
 
+async fn route_phone_tasks(State(st): State<AppState>) -> Json<serde_json::Value> {
+    let phone = st.phone.clone();
+    let tasks = tokio::task::spawn_blocking(move || phone.list_bg_tasks())
+        .await
+        .unwrap_or_default();
+    Json(serde_json::json!({ "tasks": tasks }))
+}
+
+#[derive(Deserialize)]
+struct KillTaskReq {
+    package: String,
+}
+
+async fn route_phone_kill_task(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<AppState>,
+    Json(body): Json<KillTaskReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_pin(addr, &headers, &st.config)?;
+    let phone = st.phone.clone();
+    let (ok, count, message) =
+        tokio::task::spawn_blocking(move || phone.kill_bg_task(&body.package))
+            .await
+            .unwrap_or((false, 0, "Lỗi dọn tác vụ ngầm.".into()));
+    Ok(Json(serde_json::json!({
+        "ok": ok,
+        "count": count,
+        "message": message
+    })))
+}
+
 #[derive(Deserialize)]
 struct TapReq {
     nx: f32,
@@ -820,6 +852,8 @@ async fn main() {
         .route("/api/pc/action", post(route_pc_action))
         .route("/api/phone/frame", get(route_phone_frame))
         .route("/api/phone/apps", get(route_phone_apps))
+        .route("/api/phone/tasks", get(route_phone_tasks))
+        .route("/api/phone/kill_task", post(route_phone_kill_task))
         .route("/api/phone/tap", post(route_phone_tap))
         .route("/api/phone/swipe", post(route_phone_swipe))
         .route("/api/phone/key", post(route_phone_key))

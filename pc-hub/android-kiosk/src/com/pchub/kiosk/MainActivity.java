@@ -1,6 +1,7 @@
 package com.pchub.kiosk;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
@@ -49,6 +50,7 @@ import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -56,9 +58,14 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
@@ -106,8 +113,13 @@ public class MainActivity extends Activity {
     private FrameLayout tiktokFrame;
     private WebView webTikTok;
     private boolean tiktokLoaded = false;
-    private boolean tiktokUse916 = true;
-    private Button tiktokRatioBtn;
+    private Button tasksTabBtn;
+    private LinearLayout taskManagerPane;
+    private LinearLayout taskListBox;
+    private TextView taskRamLabel;
+    private View taskRamFill;
+    private TextView taskStatusLine;
+    private boolean taskManagerVisible = false;
     private int lastCamPreviewW = 640;
     private int lastCamPreviewH = 480;
     private int lastCamOrient = 0;
@@ -287,17 +299,19 @@ public class MainActivity extends Activity {
         ));
 
         bar.addView(makeToolBtn("YT", Color.parseColor("#F87171"), Color.parseColor("#FCA5A5"), new View.OnClickListener() {
-            @Override public void onClick(View v) { closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://m.youtube.com"); }
+            @Override public void onClick(View v) { showTaskManager(false); closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://m.youtube.com"); }
         }));
         bar.addView(makeToolBtn("Web", Color.parseColor("#38BDF8"), Color.parseColor("#7DD3FC"), new View.OnClickListener() {
-            @Override public void onClick(View v) { closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://www.google.com"); }
+            @Override public void onClick(View v) { showTaskManager(false); closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://www.google.com"); }
         }));
         bar.addView(makeToolBtn("Mess", Color.parseColor("#60A5FA"), Color.parseColor("#93C5FD"), new View.OnClickListener() {
-            @Override public void onClick(View v) { closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://www.messenger.com"); }
+            @Override public void onClick(View v) { showTaskManager(false); closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://www.messenger.com"); }
         }));
         bar.addView(makeToolBtn("◁", Color.parseColor("#475569"), Color.parseColor("#E2E8F0"), new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (cameraVisible) {
+                if (taskManagerVisible) {
+                    showTaskManager(false);
+                } else if (cameraVisible) {
                     closeEmbeddedCamera();
                 } else if (zone3Page == 2) {
                     switchZone3Page(0, 1);
@@ -359,15 +373,25 @@ public class MainActivity extends Activity {
         });
         bar.addView(urlBar);
 
-        // Quick 1-tap cycle button for swipeable Zone 3 tasks (Web -> TikTok -> Media)
+        // Quick 1-tap cycle button for Media deck
         mediaTabBtn = makeToolBtn("♪", Color.parseColor("#C084FC"), Color.parseColor("#E9D5FF"), new View.OnClickListener() {
             @Override public void onClick(View v) {
+                showTaskManager(false);
                 closeEmbeddedCamera();
                 switchZone3Page(zone3Page == 2 ? 0 : 2, zone3Page == 2 ? 1 : -1);
             }
         });
-        ((LinearLayout.LayoutParams) mediaTabBtn.getLayoutParams()).setMargins(0, 0, 0, 0);
         bar.addView(mediaTabBtn);
+
+        // Multitasking / Background Task Manager button (▣)
+        tasksTabBtn = makeToolBtn("▣", Color.parseColor("#38BDF8"), Color.parseColor("#BAE6FD"), new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                closeEmbeddedCamera();
+                showTaskManager(!taskManagerVisible);
+            }
+        });
+        ((LinearLayout.LayoutParams) tasksTabBtn.getLayoutParams()).setMargins(0, 0, 0, 0);
+        bar.addView(tasksTabBtn);
 
         zone3Pane.addView(bar);
 
@@ -404,6 +428,13 @@ public class MainActivity extends Activity {
         cameraPane = buildEmbeddedCameraPane();
         cameraPane.setVisibility(View.GONE);
         zone3Container.addView(cameraPane, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        // Multitasking / Background Task Manager Drawer inside Zone 3
+        taskManagerPane = buildTaskManagerPane();
+        taskManagerPane.setVisibility(View.GONE);
+        zone3Container.addView(taskManagerPane, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
@@ -852,7 +883,9 @@ public class MainActivity extends Activity {
                         break;
                     }
                     case 'R': { // Right click -> Back inside Zone 3
-                        if (cameraVisible) {
+                        if (taskManagerVisible) {
+                            showTaskManager(false);
+                        } else if (cameraVisible) {
                             closeEmbeddedCamera();
                         } else if (zone3Page != 0) {
                             switchZone3Page(0, 1);
@@ -1035,6 +1068,7 @@ public class MainActivity extends Activity {
                     }
                     case 'T': { // Toggle TikTok 9:16 page strictly inside Zone 3 (NEVER exits PC Hub!)
                         boolean open = rest.trim().equals("1");
+                        showTaskManager(false);
                         closeEmbeddedCamera();
                         switchZone3Page(open ? 1 : 0, open ? -1 : 1);
                         break;
@@ -1044,15 +1078,62 @@ public class MainActivity extends Activity {
         });
     }
 
-    private int getWebViewMajorVersion() {
-        try {
-            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo("com.google.android.webview", 0);
-            if (pi != null && pi.versionName != null) {
-                String[] parts = pi.versionName.split("\\.");
-                if (parts.length > 0) return Integer.parseInt(parts[0]);
+    private static boolean isBlockedTrackerHost(String host) {
+        if (host == null) return false;
+        String h = host.toLowerCase();
+        return h.startsWith("mon.") || h.startsWith("mon-")
+            || h.startsWith("mcs.") || h.startsWith("mcs-")
+            || h.startsWith("log.") || h.startsWith("log-") || h.startsWith("log16-")
+            || h.contains("analytics.tiktok.com")
+            || h.contains("business-api.tiktok.com")
+            || h.contains("mssdk")
+            || h.contains("sentry.io")
+            || h.contains("doubleclick.net")
+            || h.contains("googlesyndication.com")
+            || h.contains("google-analytics.com");
+    }
+
+    private void configureTikTokWebView(WebView wv) {
+        configureZone3WebView(wv);
+        WebSettings s = wv.getSettings();
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        s.setSupportZoom(false);
+        s.setBuiltInZoomControls(false);
+        wv.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+        }
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request != null && request.getUrl() != null) {
+                    if (isBlockedTrackerHost(request.getUrl().getHost())) {
+                        return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", null, new ByteArrayInputStream(new byte[0]));
+                    }
+                }
+                return super.shouldInterceptRequest(view, request);
             }
-        } catch (Exception ignored) {}
-        return 70;
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request.getUrl() != null) {
+                    return interceptZone3Url(view, request.getUrl().toString());
+                }
+                return false;
+            }
+
+            @SuppressWarnings("deprecation")
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return interceptZone3Url(view, url);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                injectTikTokViewport();
+                applyImmersiveMode();
+            }
+        });
     }
 
     private FrameLayout buildTikTok916Page() {
@@ -1060,12 +1141,12 @@ public class MainActivity extends Activity {
         outer.setBackgroundColor(Color.parseColor("#040612"));
         outer.setClickable(true);
 
-        // True 9:16 portrait container centered inside Zone 3!
+        // True 9:16 portrait container centered inside Zone 3 (clean, no floating badge!)
         tiktokFrame = new FrameLayout(this);
         tiktokFrame.setBackgroundColor(Color.BLACK);
         GradientDrawable frameBg = new GradientDrawable();
         frameBg.setColor(Color.BLACK);
-        frameBg.setStroke(dp(1), Color.parseColor("#334155"));
+        frameBg.setStroke(dp(1), Color.parseColor("#1E293B"));
         tiktokFrame.setBackground(frameBg);
         FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
@@ -1078,7 +1159,7 @@ public class MainActivity extends Activity {
         webTikTok.setLayoutParams(new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ));
-        configureZone3WebView(webTikTok);
+        configureTikTokWebView(webTikTok);
         tiktokFrame.addView(webTikTok);
         outer.addView(tiktokFrame);
 
@@ -1090,61 +1171,6 @@ public class MainActivity extends Activity {
             }
         });
 
-        // Floating 9:16 / Full aspect-ratio toggle pill at top-right of TikTok page
-        tiktokRatioBtn = makeToolBtn("9:16", Color.parseColor("#F472B6"), Color.parseColor("#FCE7F3"), new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                tiktokUse916 = !tiktokUse916;
-                tiktokRatioBtn.setText(tiktokUse916 ? "9:16" : "Full");
-                applyTikTokAspectRatio(outer.getWidth(), outer.getHeight());
-            }
-        });
-        FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(22)
-        );
-        rlp.gravity = Gravity.TOP | Gravity.END;
-        rlp.setMargins(0, dp(6), dp(6), 0);
-        outer.addView(tiktokRatioBtn, rlp);
-
-        // If device still runs legacy Chromium < 80, show helpful 1-tap Play Store WebView update bar!
-        int wvMajor = getWebViewMajorVersion();
-        if (wvMajor < 80) {
-            LinearLayout warn = new LinearLayout(this);
-            warn.setOrientation(LinearLayout.HORIZONTAL);
-            warn.setGravity(Gravity.CENTER_VERTICAL);
-            warn.setPadding(dp(7), dp(4), dp(7), dp(4));
-            GradientDrawable wBg = new GradientDrawable();
-            wBg.setColor(Color.parseColor("#DD1E1B4B"));
-            wBg.setCornerRadius(dp(8));
-            wBg.setStroke(dp(1), Color.parseColor("#FDE047"));
-            warn.setBackground(wBg);
-
-            TextView wt = new TextView(this);
-            wt.setText("WebView " + wvMajor + " cũ → cập nhật để xem TikTok");
-            wt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-            wt.setTextColor(Color.parseColor("#FEF08A"));
-            wt.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            warn.addView(wt);
-
-            Button upd = makeToolBtn("Cập nhật", Color.parseColor("#34D399"), Color.parseColor("#A7F3D0"), new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    try {
-                        Intent it = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.webview"));
-                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        startActivity(it);
-                    } catch (Exception ignored) {}
-                }
-            });
-            ((LinearLayout.LayoutParams) upd.getLayoutParams()).setMargins(dp(4), 0, 0, 0);
-            warn.addView(upd);
-
-            FrameLayout.LayoutParams wlp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            wlp.gravity = Gravity.BOTTOM;
-            wlp.setMargins(dp(6), 0, dp(6), dp(6));
-            outer.addView(warn, wlp);
-        }
-
         return outer;
     }
 
@@ -1155,18 +1181,31 @@ public class MainActivity extends Activity {
         float wDp = wPx / density;
         float scale = Math.max(0.42f, Math.min(1.0f, wDp / 375.0f));
         String scaleStr = String.format(java.util.Locale.US, "%.3f", scale);
-        String jsVp =
+        String jsOpt =
             "(function(){"
             + "var m=document.querySelector('meta[name=\"viewport\"]');"
             + "if(!m){m=document.createElement('meta');m.name='viewport';if(document.head)document.head.appendChild(m);}"
             + "if(m)m.content='width=375,initial-scale=" + scaleStr + ",minimum-scale=" + scaleStr + ",maximum-scale=1.0,user-scalable=no';"
+            + "if(!document.getElementById('pchub-tt-lite')){"
+            + "var st=document.createElement('style');st.id='pchub-tt-lite';"
+            + "st.textContent='*{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;text-shadow:none!important;box-shadow:none!important;scroll-behavior:auto!important;}"
+            + "a[href*=\"onelink.me\"],[class*=\"OpenApp\"],[class*=\"open-app\"],[data-e2e*=\"open-app\"]{display:none!important;}';"
+            + "if(document.head)document.head.appendChild(st);}"
+            + "if(!window.__pchubVidGuard){window.__pchubVidGuard=true;"
+            + "setInterval(function(){"
+            + "var vh=window.innerHeight||660;var vids=document.querySelectorAll('video');"
+            + "for(var i=0;i<vids.length;i++){var v=vids[i];var rc=v.getBoundingClientRect();"
+            + "var vis=(rc.bottom>vh*0.2 && rc.top<vh*0.8);"
+            + "if(!vis && !v.paused){try{v.pause();}catch(_){}}"
+            + "if(!vis && v.preload!=='none'){v.preload='none';}}"
+            + "},900);}"
             + "})();";
-        webTikTok.evaluateJavascript(jsVp, null);
+        webTikTok.evaluateJavascript(jsOpt, null);
     }
 
     private void applyTikTokAspectRatio(int outerW, int outerH) {
         if (tiktokFrame == null || outerW <= 0 || outerH <= 0) return;
-        int targetW = tiktokUse916 ? Math.min(outerW, Math.round(outerH * 9.0f / 16.0f)) : outerW;
+        int targetW = Math.min(outerW, Math.round(outerH * 9.0f / 16.0f));
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) tiktokFrame.getLayoutParams();
         if (lp.width != targetW || lp.height != outerH) {
             lp.width = targetW;
@@ -1183,6 +1222,13 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void pauseWebViewMedia(WebView wv) {
+        if (wv == null) return;
+        try {
+            wv.evaluateJavascript("(function(){document.querySelectorAll('video,audio').forEach(function(e){try{e.pause();}catch(_){}});})();", null);
+        } catch (Exception ignored) {}
+    }
+
     private void updateStripIndicators() {
         if (mediaTabBtn != null) {
             mediaTabBtn.setText(zone3Page == 2 ? "Web" : (mediaIsPlaying ? "▶" : "♪"));
@@ -1191,25 +1237,40 @@ public class MainActivity extends Activity {
 
     private void switchZone3Page(int targetPage, int slideDir) {
         if (targetPage < 0 || targetPage > 2) return;
+        showTaskManager(false);
         zone3Page = targetPage;
         mediaDeckVisible = (targetPage == 2);
         int w = zone3Container != null ? zone3Container.getWidth() : dp(280);
         if (w <= 0) w = dp(280);
         float startX = (slideDir < 0) ? (w * 0.25f) : (-w * 0.25f);
 
-        if (webApp != null) webApp.setVisibility(targetPage == 0 ? View.VISIBLE : View.GONE);
+        if (webApp != null) {
+            if (targetPage == 0) {
+                webApp.setVisibility(View.VISIBLE);
+                webApp.onResume();
+            } else {
+                pauseWebViewMedia(webApp);
+                webApp.onPause();
+                webApp.setVisibility(View.GONE);
+            }
+        }
         if (tiktokPage != null) {
             if (targetPage == 1) {
-                if (!tiktokLoaded && webTikTok != null) {
-                    tiktokLoaded = true;
-                    webTikTok.loadUrl("https://www.tiktok.com/foryou");
+                if (webTikTok != null) {
+                    webTikTok.onResume();
+                    if (!tiktokLoaded) {
+                        tiktokLoaded = true;
+                        webTikTok.loadUrl("https://www.tiktok.com/foryou");
+                    }
                 }
                 tiktokPage.setVisibility(View.VISIBLE);
                 tiktokPage.setTranslationX(startX);
                 tiktokPage.setAlpha(0f);
-                tiktokPage.animate().translationX(0f).alpha(1f).setDuration(180).start();
+                tiktokPage.animate().translationX(0f).alpha(1f).setDuration(150).start();
                 applyTikTokAspectRatio(zone3Container.getWidth(), zone3Container.getHeight());
             } else {
+                pauseWebViewMedia(webTikTok);
+                if (webTikTok != null) webTikTok.onPause();
                 tiktokPage.setVisibility(View.GONE);
             }
         }
@@ -1218,12 +1279,416 @@ public class MainActivity extends Activity {
                 mediaDeckView.setVisibility(View.VISIBLE);
                 mediaDeckView.setTranslationX(startX);
                 mediaDeckView.setAlpha(0f);
-                mediaDeckView.animate().translationX(0f).alpha(1f).setDuration(180).start();
+                mediaDeckView.animate().translationX(0f).alpha(1f).setDuration(150).start();
             } else {
                 mediaDeckView.setVisibility(View.GONE);
             }
         }
         updateStripIndicators();
+    }
+
+    // ===== MULTITASKING / BACKGROUND TASK MANAGER INSIDE ZONE 3 =====
+    private LinearLayout buildTaskManagerPane() {
+        LinearLayout pane = new LinearLayout(this);
+        pane.setOrientation(LinearLayout.VERTICAL);
+        pane.setBackgroundColor(Color.parseColor("#06091A"));
+        pane.setPadding(dp(10), dp(8), dp(10), dp(8));
+        pane.setClickable(true);
+
+        // Header Row
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        TextView title = new TextView(this);
+        title.setText("✦ ĐA NHIỆM • TÁC VỤ NGẦM");
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        title.setTypeface(null, Typeface.BOLD);
+        title.setTextColor(Color.parseColor("#BAE6FD"));
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        head.addView(title);
+
+        head.addView(makeToolBtn("↻", Color.parseColor("#38BDF8"), Color.parseColor("#BAE6FD"), new View.OnClickListener() {
+            @Override public void onClick(View v) { refreshTaskManager(); }
+        }));
+        Button closeBtn = makeToolBtn("✕", Color.parseColor("#FB7185"), Color.parseColor("#FECDD3"), new View.OnClickListener() {
+            @Override public void onClick(View v) { showTaskManager(false); }
+        });
+        ((LinearLayout.LayoutParams) closeBtn.getLayoutParams()).setMargins(0, 0, 0, 0);
+        head.addView(closeBtn);
+        pane.addView(head);
+
+        // Live Phone RAM Card
+        LinearLayout ramCard = new LinearLayout(this);
+        ramCard.setOrientation(LinearLayout.VERTICAL);
+        ramCard.setPadding(dp(8), dp(6), dp(8), dp(6));
+        GradientDrawable rcBg = new GradientDrawable();
+        rcBg.setColor(Color.parseColor("#0E1530"));
+        rcBg.setCornerRadius(dp(8));
+        rcBg.setStroke(dp(1), Color.parseColor("#334155"));
+        ramCard.setBackground(rcBg);
+        LinearLayout.LayoutParams rcLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        rcLp.setMargins(0, dp(6), 0, dp(6));
+        ramCard.setLayoutParams(rcLp);
+
+        taskRamLabel = new TextView(this);
+        taskRamLabel.setText("RAM ĐT: đang đọc...");
+        taskRamLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        taskRamLabel.setTypeface(null, Typeface.BOLD);
+        taskRamLabel.setTextColor(Color.parseColor("#E2E8F0"));
+        ramCard.addView(taskRamLabel);
+
+        FrameLayout barTrack = new FrameLayout(this);
+        GradientDrawable trBg = new GradientDrawable();
+        trBg.setColor(Color.parseColor("#1E293B"));
+        trBg.setCornerRadius(dp(4));
+        barTrack.setBackground(trBg);
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(6)
+        );
+        trLp.setMargins(0, dp(4), 0, 0);
+        barTrack.setLayoutParams(trLp);
+
+        taskRamFill = new View(this);
+        GradientDrawable fillBg = new GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            new int[] { Color.parseColor("#38BDF8"), Color.parseColor("#C084FC") }
+        );
+        fillBg.setCornerRadius(dp(4));
+        taskRamFill.setBackground(fillBg);
+        taskRamFill.setLayoutParams(new FrameLayout.LayoutParams(dp(80), ViewGroup.LayoutParams.MATCH_PARENT));
+        barTrack.addView(taskRamFill);
+        ramCard.addView(barTrack);
+
+        taskStatusLine = new TextView(this);
+        taskStatusLine.setText("Chọn từng tác vụ để tắt hoặc bấm Dọn tất cả");
+        taskStatusLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
+        taskStatusLine.setTextColor(Color.parseColor("#94A3B8"));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        stLp.setMargins(0, dp(3), 0, 0);
+        taskStatusLine.setLayoutParams(stLp);
+        ramCard.addView(taskStatusLine);
+        pane.addView(ramCard);
+
+        // Scrollable Tasks Container
+        ScrollView sv = new ScrollView(this);
+        sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        );
+        svLp.setMargins(0, 0, 0, dp(6));
+        sv.setLayoutParams(svLp);
+
+        taskListBox = new LinearLayout(this);
+        taskListBox.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(taskListBox, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+        pane.addView(sv);
+
+        // Bottom Actions: Clean All Background + Native Android Recents
+        LinearLayout foot = new LinearLayout(this);
+        foot.setOrientation(LinearLayout.HORIZONTAL);
+        foot.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(36)
+        ));
+
+        Button cleanAllBtn = makeDeckActionBtn("✦ Dọn tất cả ngầm", Color.parseColor("#0D2B26"), Color.parseColor("#34D399"), Color.parseColor("#A7F3D0"), 11.5f);
+        cleanAllBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { killAllBackgroundTasks(); }
+        });
+        LinearLayout.LayoutParams caLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.8f);
+        caLp.setMargins(0, 0, dp(6), 0);
+        cleanAllBtn.setLayoutParams(caLp);
+        foot.addView(cleanAllBtn);
+
+        Button recentsBtn = makeDeckActionBtn("⊞ ĐT", Color.parseColor("#141B3A"), Color.parseColor("#818CF8"), Color.parseColor("#C7D2FE"), 11f);
+        recentsBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        String body = "{\"key\":\"recent\"}";
+                        if (!postJson("http://127.0.0.1:8765/api/phone/key", body)) {
+                            postJson("http://192.168.0.102:8765/api/phone/key", body);
+                        }
+                    }
+                }).start();
+            }
+        });
+        recentsBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.7f));
+        foot.addView(recentsBtn);
+        pane.addView(foot);
+
+        return pane;
+    }
+
+    private void showTaskManager(boolean show) {
+        if (taskManagerPane == null) return;
+        taskManagerVisible = show;
+        if (show) {
+            taskManagerPane.setVisibility(View.VISIBLE);
+            taskManagerPane.bringToFront();
+            refreshTaskManager();
+        } else {
+            taskManagerPane.setVisibility(View.GONE);
+        }
+    }
+
+    private void updatePhoneRamBar() {
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null || taskRamLabel == null) return;
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            long totalMb = mi.totalMem / (1024L * 1024L);
+            long availMb = mi.availMem / (1024L * 1024L);
+            long usedMb = Math.max(0L, totalMb - availMb);
+            int pct = totalMb > 0 ? (int) Math.round((usedMb * 100.0) / totalMb) : 50;
+            taskRamLabel.setText(String.format(java.util.Locale.US,
+                "RAM ĐT: %d / %d MB (%d%%) • Trống %d MB", usedMb, totalMb, pct, availMb));
+            if (taskRamFill != null && taskRamFill.getParent() instanceof View) {
+                final int parentW = ((View) taskRamFill.getParent()).getWidth();
+                final int targetW = parentW > 0 ? Math.max(dp(10), (parentW * pct) / 100) : dp(Math.max(10, pct * 2));
+                ViewGroup.LayoutParams lp = taskRamFill.getLayoutParams();
+                lp.width = targetW;
+                taskRamFill.setLayoutParams(lp);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void addTaskSectionHeader(String label) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setTextColor(Color.parseColor("#7DD3FC"));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        lp.setMargins(0, dp(4), 0, dp(3));
+        tv.setLayoutParams(lp);
+        taskListBox.addView(tv);
+    }
+
+    private void addTaskRow(String name, String sub, boolean active, View.OnClickListener onKill) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(8), dp(5), dp(6), dp(5));
+        GradientDrawable rBg = new GradientDrawable();
+        rBg.setColor(active ? Color.parseColor("#111936") : Color.parseColor("#0A0F24"));
+        rBg.setCornerRadius(dp(7));
+        rBg.setStroke(dp(1), active ? Color.parseColor("#334155") : Color.parseColor("#1E293B"));
+        row.setBackground(rBg);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        rLp.setMargins(0, 0, 0, dp(4));
+        row.setLayoutParams(rLp);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView t1 = new TextView(this);
+        t1.setText(name);
+        t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        t1.setTypeface(null, Typeface.BOLD);
+        t1.setTextColor(active ? Color.parseColor("#F1F5FF") : Color.parseColor("#64748B"));
+        t1.setSingleLine(true);
+        t1.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(t1);
+
+        TextView t2 = new TextView(this);
+        t2.setText(sub);
+        t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.8f);
+        t2.setTextColor(active ? Color.parseColor("#94A3B8") : Color.parseColor("#475569"));
+        t2.setSingleLine(true);
+        t2.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(t2);
+        row.addView(col);
+
+        if (active && onKill != null) {
+            Button killBtn = makeToolBtn("✕ Tắt", Color.parseColor("#FB7185"), Color.parseColor("#FECDD3"), onKill);
+            ((LinearLayout.LayoutParams) killBtn.getLayoutParams()).setMargins(dp(4), 0, 0, 0);
+            row.addView(killBtn);
+        } else {
+            TextView idle = new TextView(this);
+            idle.setText("Đã tắt");
+            idle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
+            idle.setTextColor(Color.parseColor("#475569"));
+            idle.setPadding(dp(6), 0, dp(4), 0);
+            row.addView(idle);
+        }
+        taskListBox.addView(row);
+    }
+
+    private void refreshTaskManager() {
+        updatePhoneRamBar();
+        if (taskListBox == null) return;
+        taskListBox.removeAllViews();
+
+        addTaskSectionHeader("TÁC VỤ TRONG Ô 3 (WEBVIEW)");
+        addTaskRow("TikTok 9:16", tiktokLoaded ? "Đang chạy ngầm • Tắt để nhẹ máy" : "Chưa mở (0 MB)", tiktokLoaded, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (webTikTok != null) {
+                    pauseWebViewMedia(webTikTok);
+                    webTikTok.onPause();
+                    webTikTok.loadUrl("about:blank");
+                    webTikTok.clearHistory();
+                }
+                tiktokLoaded = false;
+                if (zone3Page == 1) switchZone3Page(0, 1);
+                if (taskStatusLine != null) taskStatusLine.setText("✓ Đã tắt hẳn TikTok khỏi bộ nhớ!");
+                refreshTaskManager();
+            }
+        });
+
+        String webCur = (webApp != null && webApp.getUrl() != null) ? webApp.getUrl() : "";
+        boolean webActive = !webCur.isEmpty() && !"about:blank".equals(webCur);
+        String webHost = webActive ? webCur.replace("https://", "").replace("http://", "") : "Đã giải phóng";
+        addTaskRow("Trình duyệt Web / YT", webHost, webActive, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (webApp != null) {
+                    pauseWebViewMedia(webApp);
+                    webApp.loadUrl("about:blank");
+                    webApp.clearHistory();
+                }
+                if (taskStatusLine != null) taskStatusLine.setText("✓ Đã tắt tab Web / YT khỏi RAM!");
+                refreshTaskManager();
+            }
+        });
+
+        addTaskSectionHeader("ỨNG DỤNG NGẦM TRÊN ĐIỆN THOẠI");
+        final TextView loadingTv = new TextView(this);
+        loadingTv.setText("Đang quét tiến trình ngầm...");
+        loadingTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        loadingTv.setTextColor(Color.parseColor("#64748B"));
+        loadingTv.setPadding(dp(4), dp(4), dp(4), dp(4));
+        taskListBox.addView(loadingTv);
+
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String resp = getUrlText("http://127.0.0.1:8765/api/phone/tasks");
+                if (resp == null) resp = getUrlText("http://192.168.0.102:8765/api/phone/tasks");
+                final String finalResp = resp;
+                uiHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (taskListBox == null) return;
+                        taskListBox.removeView(loadingTv);
+                        if (finalResp == null) {
+                            TextView err = new TextView(MainActivity.this);
+                            err.setText("Mở pc-hub.exe trên PC để quét & tắt app ngầm ADB.");
+                            err.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.2f);
+                            err.setTextColor(Color.parseColor("#94A3B8"));
+                            taskListBox.addView(err);
+                            return;
+                        }
+                        try {
+                            JSONObject obj = new JSONObject(finalResp);
+                            JSONArray arr = obj.optJSONArray("tasks");
+                            if (arr == null || arr.length() == 0) {
+                                TextView empty = new TextView(MainActivity.this);
+                                empty.setText("✓ Không có ứng dụng ngầm nặng nào đang chạy!");
+                                empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+                                empty.setTextColor(Color.parseColor("#34D399"));
+                                empty.setPadding(dp(4), dp(4), dp(4), dp(4));
+                                taskListBox.addView(empty);
+                                return;
+                            }
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject it = arr.getJSONObject(i);
+                                final String pkg = it.optString("package", "");
+                                final String lbl = it.optString("label", pkg);
+                                double mb = it.optDouble("ram_mb", 0.0);
+                                String sub = String.format(java.util.Locale.US, "%.0f MB • %s", mb, pkg);
+                                addTaskRow(lbl, sub, true, new View.OnClickListener() {
+                                    @Override public void onClick(View v) {
+                                        killSingleBgPackage(pkg, lbl);
+                                    }
+                                });
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void killSingleBgPackage(final String pkg, final String label) {
+        if (taskStatusLine != null) taskStatusLine.setText("Đang tắt " + label + "...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String body = "{\"package\":" + jsQuote(pkg) + "}";
+                if (!postJson("http://127.0.0.1:8765/api/phone/kill_task", body)) {
+                    postJson("http://192.168.0.102:8765/api/phone/kill_task", body);
+                }
+                uiHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (taskStatusLine != null) taskStatusLine.setText("✓ Đã tắt " + label + "!");
+                        refreshTaskManager();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void killAllBackgroundTasks() {
+        if (taskStatusLine != null) taskStatusLine.setText("Đang dọn tất cả tác vụ ngầm...");
+        // Also unload inactive Zone 3 WebView to maximize free RAM!
+        if (zone3Page != 1 && tiktokLoaded && webTikTok != null) {
+            pauseWebViewMedia(webTikTok);
+            webTikTok.onPause();
+            webTikTok.loadUrl("about:blank");
+            tiktokLoaded = false;
+        } else if (zone3Page != 0 && webApp != null) {
+            pauseWebViewMedia(webApp);
+            webApp.onPause();
+            webApp.loadUrl("about:blank");
+        }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String body = "{\"package\":\"__ALL__\"}";
+                if (!postJson("http://127.0.0.1:8765/api/phone/kill_task", body)) {
+                    postJson("http://192.168.0.102:8765/api/phone/kill_task", body);
+                }
+                uiHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (taskStatusLine != null) taskStatusLine.setText("✓ Đã dọn sạch tất cả tác vụ ngầm!");
+                        refreshTaskManager();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private String getUrlText(String urlStr) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(1800);
+            conn.setReadTimeout(2500);
+            if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+                return sb.toString();
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
     }
 
     private LinearLayout buildMediaDeckPanel() {
@@ -1845,7 +2310,7 @@ public class MainActivity extends Activity {
 
         @Override
         public boolean onInterceptTouchEvent(MotionEvent ev) {
-            if (cameraVisible) return super.onInterceptTouchEvent(ev);
+            if (cameraVisible || taskManagerVisible) return super.onInterceptTouchEvent(ev);
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     downX = ev.getX();
@@ -2111,10 +2576,12 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         // Keep Back locked inside Zone 3 — never accidentally exit PC Hub!
-        if (cameraVisible) {
+        if (taskManagerVisible) {
+            showTaskManager(false);
+        } else if (cameraVisible) {
             closeEmbeddedCamera();
-        } else if (mediaDeckVisible) {
-            showMediaDeck(false);
+        } else if (zone3Page != 0) {
+            switchZone3Page(0, 1);
         } else if (customVideoView != null && customVideoCallback != null) {
             customVideoCallback.onCustomViewHidden();
         } else if (webApp != null && webApp.canGoBack()) {

@@ -48,6 +48,13 @@ pub struct PhoneApp {
     pub label: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct BgTaskInfo {
+    pub package: String,
+    pub label: String,
+    pub ram_mb: f32,
+}
+
 struct FrameCache {
     bytes: Vec<u8>,
     captured_at: Instant,
@@ -906,7 +913,6 @@ impl PhoneBridge {
             PhoneApp { package: "camera".into(), label: "Camera".into() },
             PhoneApp { package: "gallery".into(), label: "Thư viện".into() },
             PhoneApp { package: "tiktok".into(), label: "TikTok".into() },
-            PhoneApp { package: "store".into(), label: "CH Play".into() },
             PhoneApp { package: "settings".into(), label: "Cài đặt".into() },
             PhoneApp { package: "kiosk".into(), label: "PC Hub".into() },
         ];
@@ -939,6 +945,140 @@ impl PhoneBridge {
             }
         }
         apps
+    }
+
+    fn is_protected_package(pkg: &str) -> bool {
+        let p = pkg.trim();
+        p.is_empty()
+            || p == "com.pchub.kiosk"
+            || p == "com.google.android.webview"
+            || p == "com.android.systemui"
+            || p == "com.android.phone"
+            || p == "com.android.shell"
+            || p == "com.android.bluetooth"
+            || p == "com.android.nfc"
+            || p == "com.sec.android.inputmethod"
+            || p == "com.sec.android.app.launcher"
+            || p == "com.sec.imsservice"
+            || p.starts_with("android.process.")
+            || p.starts_with("com.android.providers.")
+            || p.starts_with("com.qualcomm.")
+            || p.starts_with("com.samsung.android.incallui")
+    }
+
+    fn friendly_task_label(pkg: &str) -> String {
+        match pkg {
+            "com.zhiliaoapp.musically" | "com.ss.android.ugc.trill" => "TikTok App".into(),
+            "com.tencent.mm" => "WeChat".into(),
+            "com.eg.android.AlipayGphone" => "Alipay".into(),
+            "com.baidu.searchbox" => "Baidu".into(),
+            "com.facebook.orca" => "Messenger".into(),
+            "com.facebook.katana" => "Facebook".into(),
+            "com.zing.zalo" => "Zalo".into(),
+            "com.google.android.youtube" => "YouTube App".into(),
+            "com.android.chrome" => "Chrome".into(),
+            "com.sec.android.app.sbrowser" => "Samsung Browser".into(),
+            "com.sec.android.gallery3d" => "Thư viện ảnh".into(),
+            "com.sec.android.app.camera" => "Camera gốc".into(),
+            "com.samsung.android.app.galaxyfinder" => "Galaxy Finder".into(),
+            "com.samsung.android.messaging" => "Tin nhắn".into(),
+            "com.samsung.faceservice" => "FaceService".into(),
+            "com.sec.spp.push" => "Samsung Push".into(),
+            "com.samsung.cmh" => "Samsung CMH".into(),
+            "com.samsung.ipservice" => "Samsung IPService".into(),
+            "com.enhance.gameservice" => "Game Service".into(),
+            "com.samsung.android.shealth" => "Samsung Health".into(),
+            "com.samsung.android.scloud" => "Samsung Cloud".into(),
+            "com.samsung.android.oneconnect" => "SmartThings".into(),
+            "com.samsung.android.weather" | "com.sec.android.daemonapp" => "Thời tiết".into(),
+            "com.samsung.android.app.music.chn" => "Samsung Music".into(),
+            "com.samsung.android.email.provider" => "Email".into(),
+            "com.mobilesrepublic.sohu.launcher" => "Sohu News".into(),
+            other => {
+                let tail = other.rsplit('.').next().unwrap_or(other);
+                let mut chars = tail.chars();
+                match chars.next() {
+                    Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => other.to_string(),
+                }
+            }
+        }
+    }
+
+    pub fn list_bg_tasks(&self) -> Vec<BgTaskInfo> {
+        let st = self.get_state();
+        if !st.connected {
+            return Vec::new();
+        }
+        let Some(out) = self.adb_out(&["-s", &st.serial, "shell", "ps", "-A", "-o", "RSS,NAME"]) else {
+            return Vec::new();
+        };
+        let mut by_pkg: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for line in out.lines().skip(1) {
+            let mut it = line.split_whitespace();
+            let Some(rss_s) = it.next() else { continue };
+            let Some(name_s) = it.next() else { continue };
+            let Ok(rss_kb) = rss_s.parse::<u64>() else { continue };
+            let base = name_s.split(':').next().unwrap_or(name_s).trim();
+            if !base.contains('.') || Self::is_protected_package(base) {
+                continue;
+            }
+            if !base
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            {
+                continue;
+            }
+            *by_pkg.entry(base.to_string()).or_insert(0) += rss_kb;
+        }
+        let mut list: Vec<BgTaskInfo> = by_pkg
+            .into_iter()
+            .filter(|(_, kb)| *kb >= 6 * 1024)
+            .map(|(pkg, kb)| BgTaskInfo {
+                label: Self::friendly_task_label(&pkg),
+                package: pkg,
+                ram_mb: ((kb as f32 / 1024.0) * 10.0).round() / 10.0,
+            })
+            .collect();
+        list.sort_by(|a, b| b.ram_mb.partial_cmp(&a.ram_mb).unwrap_or(std::cmp::Ordering::Equal));
+        list.truncate(12);
+        list
+    }
+
+    pub fn kill_bg_task(&self, target: &str) -> (bool, usize, String) {
+        let st = self.get_state();
+        if !st.connected {
+            return (false, 0, "Điện thoại chưa kết nối USB ADB.".into());
+        }
+        let t = target.trim();
+        if t == "__ALL__" {
+            let tasks = self.list_bg_tasks();
+            let mut cmd = String::from("am kill-all");
+            let mut count = 0usize;
+            for item in &tasks {
+                if !Self::is_protected_package(&item.package) {
+                    cmd.push_str("; am force-stop ");
+                    cmd.push_str(&item.package);
+                    count += 1;
+                }
+            }
+            let ok = self.adb_run(&["-s", &st.serial, "shell", &cmd]);
+            let msg = if count > 0 {
+                format!("Đã dọn {} tác vụ ngầm!", count)
+            } else {
+                "Đã dọn sạch bộ nhớ đệm ngầm!".into()
+            };
+            return (ok, count, msg);
+        }
+        if Self::is_protected_package(t)
+            || !t.contains('.')
+            || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+        {
+            return (false, 0, "Gói hệ thống được bảo vệ, không tắt.".into());
+        }
+        let ok = self.adb_run(&["-s", &st.serial, "shell", "am", "force-stop", t]);
+        let label = Self::friendly_task_label(t);
+        (ok, if ok { 1 } else { 0 }, format!("Đã tắt {}!", label))
     }
 
     pub fn launch_scrcpy(&self) -> (bool, String) {
