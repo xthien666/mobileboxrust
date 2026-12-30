@@ -27,6 +27,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.Message;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
@@ -112,6 +113,7 @@ public class MainActivity extends Activity {
     private FrameLayout tiktokPage;
     private FrameLayout tiktokFrame;
     private WebView webTikTok;
+    private WebView tiktokPopupWebView;
     private boolean tiktokLoaded = false;
     private Button tasksTabBtn;
     private LinearLayout taskManagerPane;
@@ -313,6 +315,12 @@ public class MainActivity extends Activity {
                     showTaskManager(false);
                 } else if (cameraVisible) {
                     closeEmbeddedCamera();
+                } else if (tiktokPopupWebView != null) {
+                    if (tiktokPopupWebView.canGoBack()) {
+                        tiktokPopupWebView.goBack();
+                    } else {
+                        closeTikTokPopup();
+                    }
                 } else if (zone3Page == 2) {
                     switchZone3Page(0, 1);
                 } else if (zone3Page == 1) {
@@ -330,7 +338,9 @@ public class MainActivity extends Activity {
         }));
         bar.addView(makeToolBtn("↻", Color.parseColor("#475569"), Color.parseColor("#E2E8F0"), new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (zone3Page == 1 && webTikTok != null) {
+                if (tiktokPopupWebView != null) {
+                    tiktokPopupWebView.reload();
+                } else if (zone3Page == 1 && webTikTok != null) {
                     webTikTok.reload();
                 } else {
                     webApp.reload();
@@ -861,7 +871,7 @@ public class MainActivity extends Activity {
                                 boolean handled = dispatchVirtualScroll(x, y, vscroll);
                                 if (!handled) {
                                     // Smart fallback: scroll deepest scrollable container at (x, y) or window
-                                    WebView target = (x >= webHub.getWidth()) ? webApp : webHub;
+                                    WebView target = (x >= webHub.getWidth()) ? getActiveZone3WebView() : webHub;
                                     int scrollPx = -(rawDelta * 2);
                                     int[] loc = new int[2];
                                     target.getLocationOnScreen(loc);
@@ -887,6 +897,12 @@ public class MainActivity extends Activity {
                             showTaskManager(false);
                         } else if (cameraVisible) {
                             closeEmbeddedCamera();
+                        } else if (tiktokPopupWebView != null) {
+                            if (tiktokPopupWebView.canGoBack()) {
+                                tiktokPopupWebView.goBack();
+                            } else {
+                                closeTikTokPopup();
+                            }
                         } else if (zone3Page != 0) {
                             switchZone3Page(0, 1);
                         } else if (customVideoView != null && customVideoCallback != null) {
@@ -918,7 +934,7 @@ public class MainActivity extends Activity {
                                     urlBar.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, kc, 0));
                                 }
                             } else {
-                                WebView activeZ3 = (zone3Page == 1 && webTikTok != null) ? webTikTok : webApp;
+                                WebView activeZ3 = getActiveZone3WebView();
                                 WebView target = (cursorView.cx < webHub.getWidth()) ? webHub : activeZ3;
                                 if (kc == KeyEvent.KEYCODE_DEL) {
                                     String jsDel =
@@ -964,12 +980,12 @@ public class MainActivity extends Activity {
                                 int end = Math.max(s, e);
                                 urlBar.getEditableText().replace(start, end, rest);
                             } else {
-                                WebView activeZ3 = (zone3Page == 1 && webTikTok != null) ? webTikTok : webApp;
+                                WebView activeZ3 = getActiveZone3WebView();
                                 WebView target = (cursorView.cx < webHub.getWidth()) ? webHub : activeZ3;
                                 String jsIns =
                                     "(function(t){var el=document.activeElement;"
                                     + "if(!el||el===document.body||el===document.documentElement){"
-                                    + "el=document.querySelector('input[type=\"search\"],input[name=\"search_query\"],input[type=\"text\"],input:not([type]),textarea,[contenteditable=\"true\"]');"
+                                    + "el=document.querySelector('input[type=\"search\"],input[name=\"search_query\"],input[type=\"text\"],input[type=\"email\"],input[type=\"password\"],input[type=\"tel\"],input[type=\"number\"],input:not([type]),textarea,[contenteditable=\"true\"]');"
                                     + "if(el)el.focus();}"
                                     + "if(!el)return;"
                                     + "if(document.execCommand&&document.execCommand('insertText',false,t))return;"
@@ -1026,12 +1042,12 @@ public class MainActivity extends Activity {
                                     int e = Math.max(0, urlBar.getSelectionEnd());
                                     urlBar.getEditableText().replace(Math.min(s, e), Math.max(s, e), text);
                                 } else {
-                                    WebView activeZ3 = (zone3Page == 1 && webTikTok != null) ? webTikTok : webApp;
+                                    WebView activeZ3 = getActiveZone3WebView();
                                 WebView target = (cursorView.cx < webHub.getWidth()) ? webHub : activeZ3;
                                     String jsPaste =
                                         "(function(t){var el=document.activeElement;"
                                         + "if(!el||el===document.body||el===document.documentElement){"
-                                        + "el=document.querySelector('input[type=\"search\"],input[name=\"search_query\"],input[type=\"text\"],input:not([type]),textarea,[contenteditable=\"true\"]');"
+                                        + "el=document.querySelector('input[type=\"search\"],input[name=\"search_query\"],input[type=\"text\"],input[type=\"email\"],input[type=\"password\"],input[type=\"tel\"],input[type=\"number\"],input:not([type]),textarea,[contenteditable=\"true\"]');"
                                         + "if(el)el.focus();}"
                                         + "if(!el)return;"
                                         + "if(document.execCommand&&document.execCommand('insertText',false,t))return;"
@@ -1078,19 +1094,44 @@ public class MainActivity extends Activity {
         });
     }
 
+    private WebView getActiveZone3WebView() {
+        if (zone3Page == 1) {
+            if (tiktokPopupWebView != null) return tiktokPopupWebView;
+            if (webTikTok != null) return webTikTok;
+        }
+        return webApp;
+    }
+
     private static boolean isBlockedTrackerHost(String host) {
         if (host == null) return false;
         String h = host.toLowerCase();
-        return h.startsWith("mon.") || h.startsWith("mon-")
-            || h.startsWith("mcs.") || h.startsWith("mcs-")
-            || h.startsWith("log.") || h.startsWith("log-") || h.startsWith("log16-")
-            || h.contains("analytics.tiktok.com")
-            || h.contains("business-api.tiktok.com")
-            || h.contains("mssdk")
-            || h.contains("sentry.io")
-            || h.contains("doubleclick.net")
+        // NEVER block TikTok/ByteDance/mssdk login/security endpoints — only pure 3rd-party ad beacons!
+        return h.contains("doubleclick.net")
             || h.contains("googlesyndication.com")
-            || h.contains("google-analytics.com");
+            || h.contains("google-analytics.com")
+            || h.contains("sentry.io");
+    }
+
+    private void applyCleanChromeMobileUA(WebSettings s) {
+        try {
+            String ua = s.getUserAgentString();
+            if (ua != null) {
+                // Remove "; wv" token so Google / Facebook OAuth login NEVER rejects with 403 disallowed_useragent!
+                String clean = ua.replace("; wv)", ")").replace(" wv)", ")");
+                s.setUserAgentString(clean);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void closeTikTokPopup() {
+        if (tiktokPopupWebView != null) {
+            try {
+                if (tiktokFrame != null) tiktokFrame.removeView(tiktokPopupWebView);
+                tiktokPopupWebView.loadUrl("about:blank");
+                tiktokPopupWebView.destroy();
+            } catch (Exception ignored) {}
+            tiktokPopupWebView = null;
+        }
     }
 
     private void configureTikTokWebView(WebView wv) {
@@ -1099,7 +1140,12 @@ public class MainActivity extends Activity {
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setSupportZoom(false);
         s.setBuiltInZoomControls(false);
-        wv.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        // Enable OAuth popups (Google/Facebook/QR login) strictly inside tiktokFrame!
+        s.setSupportMultipleWindows(true);
+        s.setJavaScriptCanOpenWindowsAutomatically(true);
+        applyCleanChromeMobileUA(s);
+        // IMPORTANT: Keep default LAYER_TYPE_NONE — LAYER_TYPE_HARDWARE causes black FBO screen on Adreno 405 (Android 8.0) when switching video <-> Login DOM!
+        wv.setLayerType(View.LAYER_TYPE_NONE, null);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
         }
@@ -1129,9 +1175,96 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageCommitVisible(WebView view, String url) {
+                injectTikTokViewport(view);
+            }
+
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                injectTikTokViewport(view);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
-                injectTikTokViewport();
+                injectTikTokViewport(view);
                 applyImmersiveMode();
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                return true;
+            }
+        });
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public android.graphics.Bitmap getDefaultVideoPoster() {
+                android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
+                bmp.eraseColor(Color.BLACK);
+                return bmp;
+            }
+
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    request.grant(request.getResources());
+                }
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                if (tiktokFrame == null || resultMsg == null) return false;
+                closeTikTokPopup();
+                final WebView popup = new WebView(MainActivity.this);
+                popup.setBackgroundColor(Color.WHITE);
+                popup.setLayerType(View.LAYER_TYPE_NONE, null);
+                WebSettings ps = popup.getSettings();
+                ps.setJavaScriptEnabled(true);
+                ps.setDomStorageEnabled(true);
+                ps.setDatabaseEnabled(true);
+                ps.setUseWideViewPort(true);
+                ps.setLoadWithOverviewMode(true);
+                ps.setSupportMultipleWindows(false);
+                ps.setJavaScriptCanOpenWindowsAutomatically(true);
+                applyCleanChromeMobileUA(ps);
+                CookieManager cm = CookieManager.getInstance();
+                cm.setAcceptCookie(true);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    cm.setAcceptThirdPartyCookies(popup, true);
+                }
+                popup.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && req.getUrl() != null) {
+                            return interceptZone3Url(v, req.getUrl().toString());
+                        }
+                        return false;
+                    }
+                    @Override
+                    public void onPageFinished(WebView v, String url) {
+                        injectTikTokViewport(v);
+                        applyImmersiveMode();
+                    }
+                });
+                popup.setWebChromeClient(new WebChromeClient() {
+                    @Override
+                    public void onCloseWindow(WebView window) {
+                        closeTikTokPopup();
+                    }
+                });
+                tiktokPopupWebView = popup;
+                tiktokFrame.addView(popup, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                ));
+                popup.requestFocus();
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(popup);
+                resultMsg.sendToTarget();
+                return true;
+            }
+
+            @Override
+            public void onCloseWindow(WebView window) {
+                closeTikTokPopup();
             }
         });
     }
@@ -1175,20 +1308,30 @@ public class MainActivity extends Activity {
     }
 
     private void injectTikTokViewport() {
-        if (webTikTok == null) return;
+        injectTikTokViewport(webTikTok);
+    }
+
+    private void injectTikTokViewport(WebView targetWv) {
+        if (targetWv == null) return;
         float density = Math.max(1f, getResources().getDisplayMetrics().density);
         int wPx = tiktokFrame != null && tiktokFrame.getWidth() > 0 ? tiktokFrame.getWidth() : dp(185);
         float wDp = wPx / density;
         float scale = Math.max(0.42f, Math.min(1.0f, wDp / 375.0f));
         String scaleStr = String.format(java.util.Locale.US, "%.3f", scale);
+        String targetVp = "width=375,initial-scale=" + scaleStr + ",minimum-scale=" + scaleStr + ",maximum-scale=1.0,user-scalable=no";
         String jsOpt =
             "(function(){"
-            + "var m=document.querySelector('meta[name=\"viewport\"]');"
+            + "var vp='" + targetVp + "';"
+            + "function applyVp(){var m=document.querySelector('meta[name=\"viewport\"]');"
             + "if(!m){m=document.createElement('meta');m.name='viewport';if(document.head)document.head.appendChild(m);}"
-            + "if(m)m.content='width=375,initial-scale=" + scaleStr + ",minimum-scale=" + scaleStr + ",maximum-scale=1.0,user-scalable=no';"
+            + "if(m && m.content!==vp)m.content=vp;}"
+            + "applyVp();"
+            + "if(!window.__pchubVpLock){window.__pchubVpLock=true;"
+            + "setInterval(applyVp, 600);}"
+            + "if(location.hostname.indexOf('tiktok.com')>=0){"
             + "if(!document.getElementById('pchub-tt-lite')){"
             + "var st=document.createElement('style');st.id='pchub-tt-lite';"
-            + "st.textContent='*{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;text-shadow:none!important;box-shadow:none!important;scroll-behavior:auto!important;}"
+            + "st.textContent='*{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;scroll-behavior:auto!important;}"
             + "a[href*=\"onelink.me\"],[class*=\"OpenApp\"],[class*=\"open-app\"],[data-e2e*=\"open-app\"]{display:none!important;}';"
             + "if(document.head)document.head.appendChild(st);}"
             + "if(!window.__pchubVidGuard){window.__pchubVidGuard=true;"
@@ -1198,9 +1341,9 @@ public class MainActivity extends Activity {
             + "var vis=(rc.bottom>vh*0.2 && rc.top<vh*0.8);"
             + "if(!vis && !v.paused){try{v.pause();}catch(_){}}"
             + "if(!vis && v.preload!=='none'){v.preload='none';}}"
-            + "},900);}"
+            + "},1100);}}"
             + "})();";
-        webTikTok.evaluateJavascript(jsOpt, null);
+        targetWv.evaluateJavascript(jsOpt, null);
     }
 
     private void applyTikTokAspectRatio(int outerW, int outerH) {
@@ -1538,6 +1681,7 @@ public class MainActivity extends Activity {
         addTaskSectionHeader("TÁC VỤ TRONG Ô 3 (WEBVIEW)");
         addTaskRow("TikTok 9:16", tiktokLoaded ? "Đang chạy ngầm • Tắt để nhẹ máy" : "Chưa mở (0 MB)", tiktokLoaded, new View.OnClickListener() {
             @Override public void onClick(View v) {
+                closeTikTokPopup();
                 if (webTikTok != null) {
                     pauseWebViewMedia(webTikTok);
                     webTikTok.onPause();
@@ -2580,6 +2724,12 @@ public class MainActivity extends Activity {
             showTaskManager(false);
         } else if (cameraVisible) {
             closeEmbeddedCamera();
+        } else if (tiktokPopupWebView != null) {
+            if (tiktokPopupWebView.canGoBack()) {
+                tiktokPopupWebView.goBack();
+            } else {
+                closeTikTokPopup();
+            }
         } else if (zone3Page != 0) {
             switchZone3Page(0, 1);
         } else if (customVideoView != null && customVideoCallback != null) {
