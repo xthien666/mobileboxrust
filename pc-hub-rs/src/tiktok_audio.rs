@@ -24,6 +24,7 @@ pub struct TikTokAudioStreamer {
     frames_in: Arc<AtomicU64>,
     last_peak: Arc<AtomicUsize>,
     last_rx_ms: Arc<AtomicU64>,
+    suppress_until_ms: Arc<AtomicU64>,
     diag: Arc<Mutex<AudioStreamDiag>>,
     tx: broadcast::Sender<Bytes>,
 }
@@ -47,19 +48,27 @@ fn now_ms() -> u64 {
 
 impl TikTokAudioStreamer {
     pub fn new(_tiktok: TikTokStreamer) -> Self {
-        let (tx, _) = broadcast::channel(96);
+        // Tight 6-slot broadcast buffer (~128ms max at 21.3ms/chunk) so audio can NEVER build up multi-second lag!
+        let (tx, _) = broadcast::channel(6);
         Self {
             viewers: Arc::new(AtomicUsize::new(0)),
             ext_conns: Arc::new(AtomicUsize::new(0)),
             frames_in: Arc::new(AtomicU64::new(0)),
             last_peak: Arc::new(AtomicUsize::new(0)),
             last_rx_ms: Arc::new(AtomicU64::new(0)),
+            suppress_until_ms: Arc::new(AtomicU64::new(0)),
             diag: Arc::new(Mutex::new(AudioStreamDiag {
-                mode: "isolated_browser_bridge (PC silent, Phone-only 48kHz)".into(),
+                mode: "isolated_browser_bridge (PC silent, Phone-only 48kHz low-latency)".into(),
                 ..Default::default()
             })),
             tx,
         }
+    }
+
+    /// Briefly drops trailing in-flight PCM from the previous video right when user scrolls Next/Prev.
+    pub fn flush_for_ms(&self, ms: u64) {
+        self.suppress_until_ms
+            .store(now_ms().saturating_add(ms), Ordering::Relaxed);
     }
 
     pub fn set_ext_connected(&self, connected: bool) {
@@ -85,11 +94,18 @@ impl TikTokAudioStreamer {
     /// Receives isolated 48kHz 16-bit Stereo PCM directly from the Brave TikTok extension
     /// (PC speakers stay 100% silent for TikTok; CS2/Discord play untouched on PC headset!).
     pub fn push_ext_pcm(&self, data: Vec<u8>) {
-        if data.len() < 4 {
+        // Guarantee strict 4-byte Stereo 16-bit PCM frame alignment!
+        let aligned_len = data.len() & !3;
+        if aligned_len < 4 {
             return;
         }
+        let now = now_ms();
+        if now < self.suppress_until_ms.load(Ordering::Relaxed) {
+            return;
+        }
+        let slice = &data[..aligned_len];
         let mut peak = 0u16;
-        for chunk in data.chunks_exact(2).step_by(8) {
+        for chunk in slice.chunks_exact(2).step_by(8) {
             let s = i16::from_le_bytes([chunk[0], chunk[1]]).unsigned_abs();
             if s > peak {
                 peak = s;
@@ -97,9 +113,9 @@ impl TikTokAudioStreamer {
         }
         self.last_peak.store(peak as usize, Ordering::Relaxed);
         self.frames_in.fetch_add(1, Ordering::Relaxed);
-        self.last_rx_ms.store(now_ms(), Ordering::Relaxed);
+        self.last_rx_ms.store(now, Ordering::Relaxed);
         if self.viewers.load(Ordering::Relaxed) > 0 {
-            let _ = self.tx.send(Bytes::from(data));
+            let _ = self.tx.send(Bytes::copy_from_slice(slice));
         }
     }
 

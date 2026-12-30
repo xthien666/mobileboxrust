@@ -392,6 +392,9 @@ async fn route_tiktok_input(
     State(st): State<AppState>,
     Json(body): Json<TikTokInputReq>,
 ) -> Json<serde_json::Value> {
+    if body.action == "next" || body.action == "prev" {
+        st.tiktok_audio.flush_for_ms(140);
+    }
     let tt = st.tiktok.clone();
     let ok = tokio::task::spawn_blocking(move || tt.send_input(&body.action, body.nx, body.ny))
         .await

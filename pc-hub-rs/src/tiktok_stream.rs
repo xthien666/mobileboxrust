@@ -291,7 +291,7 @@ fn capture_window_jpeg_360x640(hwnd: HWND) -> Option<Vec<u8>> {
 const EXT_MANIFEST_JSON: &str = r#"{
   "manifest_version": 3,
   "name": "PC Hub TikTok Isolated Phone Audio",
-  "version": "1.3",
+  "version": "1.4",
   "permissions": ["declarativeNetRequest"],
   "host_permissions": [
     "*://*/*",
@@ -491,6 +491,8 @@ chrome.runtime.onConnect.addListener((port) => {
       return;
     }
     if (msg && msg.pcm) {
+      // Drop stale chunks if WS send buffer has >16KB (~85ms) queued so audio never drifts behind video!
+      if (ws.bufferedAmount > 16384) return;
       try {
         const u8 = b64ToBytes(msg.pcm);
         ws.send(u8.buffer);
@@ -520,6 +522,8 @@ const EXT_CONTENT_JS: &str = r#"(function () {
   var packetsSent = 0;
   var lastSendMs = 0;
   var keepAliveB64 = null;
+  var anyPlaying = false;
+  var silentRun = 0;
 
   function ensurePort() {
     if (port) return port;
@@ -553,10 +557,10 @@ const EXT_CONTENT_JS: &str = r#"(function () {
     }
     try {
       var AC = window.AudioContext || window.webkitAudioContext;
-      ctx = new AC({ sampleRate: 48000 });
-      // ScriptProcessorNode (2048 frames ~= 42ms) -> Stereo f32 -> i16 PCM -> bg.js -> WebSocket -> Phone!
+      ctx = new AC({ sampleRate: 48000, latencyHint: "interactive" });
+      // Low-latency 1024-frame (~21.3ms) Stereo PCM -> bg.js -> WebSocket -> Phone!
       // CRITICAL: Connect output to zeroGain (gain = 0.0) -> PC SPEAKERS / CS2 HEADSET STAY 100% SILENT!!
-      proc = ctx.createScriptProcessor(2048, 2, 2);
+      proc = ctx.createScriptProcessor(1024, 2, 2);
       zeroGain = ctx.createGain();
       zeroGain.gain.value = 0.0;
       proc.connect(zeroGain);
@@ -586,7 +590,14 @@ const EXT_CONTENT_JS: &str = r#"(function () {
         }
         lastPeak = pk;
         var now = Date.now();
-        if (pk > 4) {
+        if (pk > 2) {
+          silentRun = 0;
+        } else {
+          silentRun++;
+        }
+        // Stream continuous steady 21.3ms clock while playing (including brief pauses between words!)
+        // so Android AudioTrack NEVER underruns or crackles! Stop only after ~400ms of full pause.
+        if (anyPlaying || pk > 2 || silentRun <= 18) {
           packetsSent++;
           lastSendMs = now;
           try {
@@ -596,9 +607,8 @@ const EXT_CONTENT_JS: &str = r#"(function () {
             port = null;
           }
         } else if (now - lastSendMs >= 2500) {
-          // Gentle 10ms keepalive silence during pause/scroll so Android AudioTrack HTTP stream never times out!
           lastSendMs = now;
-          if (!keepAliveB64) keepAliveB64 = u8ToB64(new Uint8Array(1920));
+          if (!keepAliveB64) keepAliveB64 = u8ToB64(new Uint8Array(1024));
           try { p.postMessage({ pcm: keepAliveB64 }); } catch (_) { port = null; }
         }
       };
@@ -665,10 +675,15 @@ const EXT_CONTENT_JS: &str = r#"(function () {
   var tickCount = 0;
   function scan() {
     var vids = document.querySelectorAll("video, audio");
-    for (var i = 0; i < vids.length; i++) hookVideo(vids[i]);
+    var playing = false;
+    for (var i = 0; i < vids.length; i++) {
+      hookVideo(vids[i]);
+      if (!vids[i].paused && !vids[i].ended && vids[i].readyState >= 2) playing = true;
+    }
+    anyPlaying = playing;
     if (ctx && ctx.state === "suspended") ctx.resume().catch(function () {});
     tickCount++;
-    if (tickCount % 3 === 0) reportStatus();
+    if (tickCount % 4 === 0) reportStatus();
   }
 
   ensurePort();
@@ -688,7 +703,7 @@ const EXT_CONTENT_JS: &str = r#"(function () {
   } else {
     startObs();
   }
-  setInterval(scan, 350);
+  setInterval(scan, 250);
   document.addEventListener("click", ensureAudioGraph, true);
   document.addEventListener("keydown", ensureAudioGraph, true);
 })();

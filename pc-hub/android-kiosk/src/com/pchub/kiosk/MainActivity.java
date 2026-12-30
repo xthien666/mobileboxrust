@@ -130,6 +130,7 @@ public class MainActivity extends Activity {
     private Thread tiktokAudioThread;
     private volatile HttpURLConnection activeAudioConn = null;
     private volatile AudioTrack activeAudioTrack = null;
+    private volatile boolean tiktokAudioFlushReq = false;
     private Bitmap tiktokBufA = null;
     private Bitmap tiktokBufB = null;
     private boolean tiktokUseBufA = true;
@@ -1494,11 +1495,17 @@ public class MainActivity extends Activity {
         tiktokAudioThread = new Thread(new Runnable() {
             @Override
             public void run() {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+                } catch (Exception ignored) {}
                 int minBuf = AudioTrack.getMinBufferSize(
                     48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
                 );
-                int bufSize = Math.max(minBuf * 2, 16384);
-                byte[] pcm = new byte[4096];
+                // Low-latency ~42ms buffer (aligned to 4-byte stereo 16-bit frames) -> snappy & zero bloat!
+                int bufSize = Math.max(minBuf, 8192);
+                bufSize = (bufSize + 3) & ~3;
+                byte[] pcm = new byte[4096 + 4];
+                byte[] drainBuf = new byte[4096];
                 boolean useLan = false;
                 while (tiktokStreamRunning && tiktokAudioOn && kvmRunning) {
                     String urlStr = useLan
@@ -1523,11 +1530,72 @@ public class MainActivity extends Activity {
                             AudioTrack.MODE_STREAM
                         );
                         activeAudioTrack = track;
-                        track.play();
+                        tiktokAudioFlushReq = false;
+
+                        long streamPos = 0L;
+                        int carry = 0;
+                        boolean started = false;
+                        int prefillBytes = 0;
 
                         int n;
-                        while (tiktokStreamRunning && tiktokAudioOn && kvmRunning && (n = is.read(pcm)) > 0) {
-                            track.write(pcm, 0, n);
+                        while (tiktokStreamRunning && tiktokAudioOn && kvmRunning
+                               && (n = is.read(pcm, carry, 4096)) > 0) {
+                            streamPos += n;
+
+                            // Instant flush on fast Next/Prev OR live-edge catch-up if TCP backlog > 16KB (~85ms)
+                            int avail = 0;
+                            try { avail = is.available(); } catch (Exception ignored) {}
+                            if (tiktokAudioFlushReq || avail > 16384) {
+                                boolean wasExplicitFlush = tiktokAudioFlushReq;
+                                tiktokAudioFlushReq = false;
+                                if (wasExplicitFlush && started) {
+                                    try { track.pause(); track.flush(); } catch (Exception ignored) {}
+                                    started = false;
+                                    prefillBytes = 0;
+                                }
+                                // Drain queued stale TCP bytes while keeping exact 4-byte stereo alignment!
+                                int keepTarget = wasExplicitFlush ? 0 : 4096;
+                                while (avail > keepTarget && tiktokStreamRunning && tiktokAudioOn) {
+                                    int toDrop = Math.min(drainBuf.length, avail - keepTarget);
+                                    int d = is.read(drainBuf, 0, toDrop);
+                                    if (d <= 0) break;
+                                    streamPos += d;
+                                    try { avail = is.available(); } catch (Exception ignored) { avail = 0; }
+                                }
+                                // Re-align streamPos to exact 4-byte stereo frame boundary (0..3 bytes) -> ZERO crackle!
+                                int remMod = (int) (streamPos & 3L);
+                                if (remMod != 0) {
+                                    int pad = 4 - remMod;
+                                    int got = 0;
+                                    while (got < pad) {
+                                        int d = is.read(drainBuf, 0, pad - got);
+                                        if (d <= 0) break;
+                                        got += d;
+                                        streamPos += d;
+                                    }
+                                }
+                                carry = 0;
+                                continue;
+                            }
+
+                            int total = carry + n;
+                            int usable = total & ~3; // Strict multiple of 4 bytes (L16 + R16)
+                            if (usable > 0) {
+                                track.write(pcm, 0, usable);
+                                if (!started) {
+                                    prefillBytes += usable;
+                                    // Wait for 1 crisp 21ms frame before play() so startup never underruns/crackles!
+                                    if (prefillBytes >= 4096) {
+                                        track.play();
+                                        started = true;
+                                    }
+                                }
+                            }
+                            int rem = total - usable;
+                            for (int i = 0; i < rem; i++) {
+                                pcm[i] = pcm[usable + i];
+                            }
+                            carry = rem;
                         }
                     } catch (Exception ignored) {
                         useLan = !useLan;
@@ -1543,7 +1611,7 @@ public class MainActivity extends Activity {
                         }
                     }
                     if (tiktokStreamRunning && tiktokAudioOn) {
-                        try { Thread.sleep(600); } catch (InterruptedException ignored) {}
+                        try { Thread.sleep(400); } catch (InterruptedException ignored) {}
                     }
                 }
             }
@@ -1597,6 +1665,10 @@ public class MainActivity extends Activity {
     }
 
     private void sendTikTokPcInput(final String action, final Float nx, final Float ny) {
+        if ("next".equals(action) || "prev".equals(action)) {
+            // Signal audio thread to cleanly purge old video's queued PCM (thread-safe, zero race!)
+            tiktokAudioFlushReq = true;
+        }
         new Thread(new Runnable() {
             @Override public void run() {
                 StringBuilder sb = new StringBuilder();
