@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#040612">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>PC Hub — Vũ Trụ v4 (Rust)</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="cosmos-shell">
+    <!-- Top Cosmic HUD Bar: Clock + EVKey Display-Only Pill + Phone Battery + Controls -->
+    <header class="topbar">
+      <div class="top-left">
+        <span class="live-dot" id="liveDot" aria-hidden="true"></span>
+        <span class="clock" id="clockText">--:--:--</span>
+        <span class="date-label" id="dateText"></span>
+      </div>
+      <div class="top-right">
+        <span class="pill pill-kvm hidden" id="kvmPill" title="Bấm F9 để bật/tắt điều khiển điện thoại (Esc để thoát nhanh về PC)">F9</span>
+        <button class="pill pill-ime is-vi" id="imePill" title="Ngôn ngữ EVKey hiện tại (VI / EN)">VI</button>
+        <span class="pill pill-phone hidden" id="phonePill">--V</span>
+        <button class="icon-btn" id="btnFullscreen" title="Toàn màn hình" aria-label="Toàn màn hình">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
+          </svg>
+        </button>
+        <button class="icon-btn" id="btnSettings" title="Cài đặt EVKey & Bảo mật" aria-label="Cài đặt">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Zone Cosmic Command Deck -->
+    <main class="cosmos-deck">
+      <!-- ZONE 1: PC TELEMETRY (CPU / RAM / GPU / NET — NO DISK) -->
+      <section class="panel panel-telemetry" aria-label="Thông số máy tính">
+        <div class="panel-head">
+          <span class="panel-title"><i class="star-mark">✦</i> THÔNG SỐ PC</span>
+          <span class="panel-meta"><em class="fps-badge hidden" id="fpsBadge">0 FPS</em><span id="uptimeText">--</span></span>
+        </div>
+
+        <div class="stat-stack">
+          <div class="stat-block">
+            <div class="stat-top">
+              <span class="stat-name">CPU <em id="cpuFreq">-- MHz</em></span>
+              <span class="stat-val c-cyan" id="cpuVal">0%</span>
+            </div>
+            <div class="track"><div class="fill fill-cyan" id="cpuBar"></div></div>
+          </div>
+
+          <div class="stat-block">
+            <div class="stat-top">
+              <span class="stat-name">RAM <em id="ramDetail">--/-- GB</em></span>
+              <span class="stat-val c-emerald" id="ramVal">0%</span>
+            </div>
+            <div class="track"><div class="fill fill-emerald" id="ramBar"></div></div>
+          </div>
+
+          <div class="stat-block">
+            <div class="stat-top">
+              <span class="stat-name">GPU <em id="gpuVram">-- MB</em></span>
+              <span class="stat-val c-gold" id="gpuVal">0%</span>
+            </div>
+            <div class="track"><div class="fill fill-gold" id="gpuBar"></div></div>
+          </div>
+        </div>
+
+        <div class="net-strip">
+          <span class="net-down" id="netDown">↓ 0 KB/s</span>
+          <span class="net-up" id="netUp">↑ 0 KB/s</span>
+        </div>
+
+        <div class="spark-box">
+          <canvas id="sparkCanvas"></canvas>
+        </div>
+      </section>
+
+      <!-- ZONE 2: PC AUDIO SLIDER + OUTPUT DEVICE SWITCHER + MEDIA -->
+      <section class="panel panel-audio" aria-label="Điều khiển âm thanh PC">
+        <div class="sub-card vol-card">
+          <div class="sub-head">
+            <span class="sub-label"><i class="star-mark">✦</i> ÂM LƯỢNG PC</span>
+            <span class="vol-readout" id="volReadout">--%</span>
+          </div>
+          <div class="vol-row">
+            <button class="mute-btn" id="btnMute" title="Bật/Tắt tiếng" aria-label="Bật tắt tiếng">
+              <svg id="iconVolOn" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+              </svg>
+              <svg id="iconVolMute" class="hidden" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                <line x1="23" y1="9" x2="17" y2="15"/>
+                <line x1="17" y1="9" x2="23" y2="15"/>
+              </svg>
+            </button>
+            <div class="slider-wrap">
+              <input type="range" id="volSlider" min="0" max="100" value="50" aria-label="Kéo chỉnh âm lượng PC">
+            </div>
+          </div>
+        </div>
+
+        <div class="sub-card phone-sliders-card">
+          <div class="sub-head">
+            <span class="sub-label"><i class="star-mark">✦</i> ÂM LƯỢNG & SÁNG ĐT</span>
+          </div>
+          <div class="mini-slider-row">
+            <span class="mini-lbl c-violet">Loa ĐT</span>
+            <input type="range" id="phoneVolSlider" min="0" max="100" value="60" aria-label="Âm lượng điện thoại">
+            <span class="mini-val c-violet" id="phoneVolVal">60%</span>
+          </div>
+          <div class="mini-slider-row">
+            <span class="mini-lbl c-gold">Sáng ĐT</span>
+            <input type="range" id="phoneBrightSlider" min="2" max="255" value="110" aria-label="Độ sáng màn hình điện thoại">
+            <span class="mini-val c-gold" id="phoneBrightVal">43%</span>
+          </div>
+        </div>
+
+        <div class="sub-card audio-dev-card">
+          <div class="sub-head">
+            <span class="sub-label"><i class="star-mark">✦</i> ĐỔI LOA / TAI NGHE</span>
+            <button class="tiny-btn" id="btnRefreshAudio" title="Làm mới danh sách">↻</button>
+          </div>
+          <div class="device-list" id="audioDeviceList">
+            <div class="dev-empty">Đang đọc thiết bị âm thanh...</div>
+          </div>
+        </div>
+
+        <div class="now-playing hidden" id="nowPlayingBar" title="Đang phát trên PC">
+          <span class="np-note" id="npIcon">♪</span>
+          <span class="np-text" id="npText"></span>
+        </div>
+
+        <div class="mini-dock">
+          <button class="dock-btn" data-pc-action="media_prev" title="Video / Bài trước" aria-label="Bài trước">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+          </button>
+          <button class="dock-btn" id="btnPlayPause" data-pc-action="media_play_pause" title="Phát / Tạm dừng" aria-label="Phát hoặc dừng">
+            <svg id="iconPlay" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <svg id="iconPause" class="hidden" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+          </button>
+          <button class="dock-btn" data-pc-action="media_next" title="Video / Bài tiếp" aria-label="Bài tiếp">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+          </button>
+          <button class="dock-btn dock-accent" data-phone-app="camera" title="Mở Camera SM-G5700" aria-label="Mở Camera">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          </button>
+          <button class="dock-btn dock-danger" data-pc-action="lock_pc" title="Khóa PC" aria-label="Khóa PC">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </button>
+        </div>
+      </section>
+
+      <!-- ZONE 3: PHONE REMOTE CONTROL (RUNS ON SM-G5700 CPU/RAM!) -->
+      <section class="panel panel-phone" aria-label="Điều khiển điện thoại SM-G5700">
+        <div class="panel-head">
+          <span class="panel-title"><i class="star-mark">✦</i> ĐIỆN THOẠI <em id="phoneStatusTag" class="tag-off">Offline</em></span>
+          <div class="phone-head-btns">
+            <button class="tiny-btn tiny-live hidden" id="btnToggleLive" title="Bật/Tắt màn hình Live bằng chuột">Live</button>
+            <button class="tiny-btn tiny-accent hidden" id="btnScrcpy" title="Mở cửa sổ scrcpy 60fps siêu mượt">60fps</button>
+          </div>
+        </div>
+
+        <!-- PC VIEW: Live Mouse-Controlled Phone Screen -->
+        <div class="phone-stage hidden" id="pcRemoteStage">
+          <img id="phoneScreenImg" class="phone-screen-img" alt="Màn hình SM-G5700" draggable="false">
+          <div class="screen-placeholder" id="screenPlaceholder">
+            Bấm <b>Live</b> để điều khiển màn hình SM-G5700 bằng chuột<br>
+            <span>(Click = chạm • Kéo = vuốt • Con lăn = cuộn trang)</span>
+          </div>
+          <div class="tap-ripple hidden" id="tapRipple"></div>
+        </div>
+
+        <!-- PC VIEW: Quick URL / YouTube / Text Sender -->
+        <form class="phone-input-row hidden" id="phoneUrlForm">
+          <select id="phoneSendMode" aria-label="Chế độ gửi">
+            <option value="url">YT/Web</option>
+            <option value="text">Gõ chữ</option>
+          </select>
+          <input type="text" id="phoneSendInput" placeholder="Dán link, tìm YouTube hoặc gõ chữ sang đt..." autocomplete="off">
+          <button type="submit" class="send-mini">Gửi</button>
+        </form>
+
+        <!-- BOTH PC & PHONE VIEW: Quick Launch Native Phone Apps (Runs 100% on SM-G5700!) -->
+        <div class="phone-apps-grid" id="phoneAppsGrid">
+          <button class="papp papp-yt" data-phone-app="youtube">YouTube</button>
+          <button class="papp papp-web" data-phone-app="browser">Trình duyệt</button>
+          <button class="papp papp-cam" data-phone-app="camera">Camera</button>
+          <button class="papp papp-gal" data-phone-app="gallery">Thư viện</button>
+          <button class="papp papp-tk" data-phone-app="tiktok">TikTok</button>
+          <button class="papp papp-st" data-phone-app="store">CH Play</button>
+          <button class="papp" data-phone-app="settings">Cài đặt</button>
+          <button class="papp papp-more" id="btnAllPhoneApps">Tất cả app</button>
+        </div>
+
+        <!-- Android Navigation Bar -->
+        <div class="phone-nav-bar">
+          <button class="nav-pbtn" data-phone-key="back" title="Quay lại">◁</button>
+          <button class="nav-pbtn" data-phone-key="home" title="Màn hình chính">○</button>
+          <button class="nav-pbtn" data-phone-key="recent" title="Đa nhiệm">▢</button>
+          <button class="nav-pbtn" id="btnPhoneRotate" title="Xoay ngang/dọc">↻</button>
+          <button class="nav-pbtn nav-kiosk" data-phone-app="kiosk" title="Quay về màn hình PC Hub trên điện thoại">Hub</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ALL PHONE APPS PICKER MODAL -->
+  <div class="modal-backdrop hidden" id="appsModal" role="dialog" aria-modal="true" aria-labelledby="appsTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="appsTitle">Tất cả ứng dụng trên SM-G5700</h2>
+        <button class="icon-btn" id="btnCloseApps" aria-label="Đóng">✕</button>
+      </div>
+      <div class="all-apps-list" id="allAppsList">Đang tải danh sách ứng dụng...</div>
+    </div>
+  </div>
+
+  <!-- SETTINGS MODAL -->
+  <div class="modal-backdrop hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="settingsTitle">Cài đặt PC Hub (Rust v4)</h2>
+        <button class="icon-btn" id="btnCloseSettings" aria-label="Đóng">✕</button>
+      </div>
+      <form id="settingsForm" class="settings-form">
+        <label>
+          <span>Phím tắt EVKey để tự động nhận diện VI / EN</span>
+          <select id="cfgImeHotkey">
+            <option value="ctrl+shift">Ctrl + Shift (Mặc định EVKey)</option>
+            <option value="alt+z">Alt + Z</option>
+          </select>
+        </label>
+        <label>
+          <span>Mã PIN bảo vệ điều khiển qua Wi-Fi LAN (tùy chọn)</span>
+          <input type="password" id="cfgPin" placeholder="Để trống nếu không đặt hoặc giữ nguyên">
+        </label>
+        <label>
+          <span>Phím tắt chuyển nhanh điều khiển PC ↔ Điện thoại</span>
+          <select id="cfgKvmToggleKey">
+            <option value="F9">F9 (Mặc định — an toàn CS2, không đụng game)</option>
+            <option value="Insert">Insert</option>
+            <option value="Pause">Pause / Break</option>
+            <option value="ScrollLock">ScrollLock</option>
+            <option value="Apps">Apps / Menu (cạnh Alt phải)</option>
+          </select>
+        </label>
+        <label style="flex-direction:row;align-items:center;color:#F1F5FF;">
+          <input type="checkbox" id="cfgKvmEnabled" style="margin-right:8px;" checked>
+          <span>Bật điều khiển điện thoại bằng chuột & bàn phím PC (Esc thoát nhanh)</span>
+        </label>
+        <label style="flex-direction:row;align-items:center;color:#94A3B8;">
+          <input type="checkbox" id="cfgKvmEdgeSlide" style="margin-right:8px;">
+          <span>Tự trượt chuột qua mép dưới phải DISPLAY1 (tùy chọn)</span>
+        </label>
+        <label style="flex-direction:row;align-items:center;color:#F1F5FF;">
+          <input type="checkbox" id="cfgAutoSleep" style="margin-right:8px;" checked>
+          <span>Tự làm tối SM-G5700 khi khóa máy / tắt màn hình PC</span>
+        </label>
+        <div class="modal-actions">
+          <button type="submit" class="send-btn">Lưu cài đặt</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast-float hidden" id="toastFloat"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

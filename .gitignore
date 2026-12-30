@@ -1,0 +1,17 @@
+# Rust build artifacts
+pc-hub-rs/target/
+*.pdb
+
+# Android build artifacts & compiled binaries
+pc-hub/android-kiosk/build/
+*.apk
+*.dex
+*.ap_
+
+# Compiled Windows binary (build with `cargo build --release`)
+pc-hub/pc-hub.exe
+
+# Local runtime config (LAN PIN, settings), logs, and personal screenshots
+pc-hub/data/
+pc-hub/screenshots/
+*.log
