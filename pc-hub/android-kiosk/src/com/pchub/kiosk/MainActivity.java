@@ -122,6 +122,7 @@ public class MainActivity extends Activity {
     private View taskRamFill;
     private TextView taskStatusLine;
     private boolean taskManagerVisible = false;
+    private long lastTikTokWheelMs = 0L;
     private int lastCamPreviewW = 640;
     private int lastCamPreviewH = 480;
     private int lastCamOrient = 0;
@@ -587,8 +588,18 @@ public class MainActivity extends Activity {
             cm.setAcceptThirdPartyCookies(wv, true);
         }
 
-        // LOCKED-IN NAVIGATION: NEVER launch external apps! Keep every http/https strictly in Zone 3!
+        // LOCKED-IN NAVIGATION + AD BLOCKER: NEVER launch external apps & block ads in Zone 3!
         wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request != null && request.getUrl() != null) {
+                    if (isBlockedAdRequest(request.getUrl())) {
+                        return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", null, new ByteArrayInputStream(new byte[0]));
+                    }
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request.getUrl() != null) {
@@ -605,8 +616,13 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (view == webApp && url != null && url.startsWith("http") && !urlBar.hasFocus()) {
-                    urlBar.setText(url.replace("https://", "").replace("http://", ""));
+                if (view == webApp && url != null && url.startsWith("http")) {
+                    if (!urlBar.hasFocus()) {
+                        urlBar.setText(url.replace("https://", "").replace("http://", ""));
+                    }
+                    if (url.contains("youtube.com")) {
+                        injectYouTubeAdBlock(view);
+                    }
                 } else if (view == webTikTok) {
                     injectTikTokViewport();
                 }
@@ -867,6 +883,16 @@ public class MainActivity extends Activity {
                                 float y = Float.parseFloat(p[1]);
                                 int rawDelta = Integer.parseInt(p[2]);
                                 cursorView.setCursor(x, y, true);
+                                // In TikTok 9:16 feed, convert PC mouse wheel flick into a crisp vertical snap-swipe!
+                                if (zone3Page == 1 && tiktokPopupWebView == null && !cameraVisible && !taskManagerVisible
+                                    && x >= webHub.getWidth() && rawDelta != 0) {
+                                    long nowMs = SystemClock.uptimeMillis();
+                                    if (nowMs - lastTikTokWheelMs >= 360L) {
+                                        lastTikTokWheelMs = nowMs;
+                                        performTikTokWheelSwipe(rawDelta < 0);
+                                    }
+                                    break;
+                                }
                                 float vscroll = (rawDelta / 120.0f) * 3.0f;
                                 boolean handled = dispatchVirtualScroll(x, y, vscroll);
                                 if (!handled) {
@@ -1102,14 +1128,100 @@ public class MainActivity extends Activity {
         return webApp;
     }
 
-    private static boolean isBlockedTrackerHost(String host) {
-        if (host == null) return false;
-        String h = host.toLowerCase();
-        // NEVER block TikTok/ByteDance/mssdk login/security endpoints — only pure 3rd-party ad beacons!
-        return h.contains("doubleclick.net")
-            || h.contains("googlesyndication.com")
-            || h.contains("google-analytics.com")
-            || h.contains("sentry.io");
+    private static final String[] BLOCKED_AD_HOSTS = new String[] {
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
+        "pagead2.googlesyndication.com", "tpc.googlesyndication.com", "2mdn.net",
+        "google-analytics.com", "googletagmanager.com", "fundingchoicesmessages.google.com",
+        "ads.tiktok.com", "ads-sg.tiktok.com", "ads-va.tiktok.com", "ads-api.tiktok.com",
+        "business-api.tiktok.com", "analytics.tiktok.com", "analytics-sg.tiktok.com",
+        "p16-ad-sg.ibyteimg.com", "v16-ad.tiktokcdn.com",
+        "adnxs.com", "taboola.com", "outbrain.com", "criteo.com", "criteo.net",
+        "pubmatic.com", "rubiconproject.com", "openx.net", "scorecardresearch.com",
+        "moatads.com", "amazon-adsystem.com", "mgid.com", "popads.net", "propellerads.com",
+        "admicro.vn", "adtima.vn", "ants.vn", "eclick.vn", "sentry.io", "hotjar.com", "clarity.ms"
+    };
+
+    private static boolean isBlockedAdRequest(Uri uri) {
+        if (uri == null) return false;
+        String host = uri.getHost();
+        if (host != null) {
+            String h = host.toLowerCase();
+            // NEVER block login / security / OAuth endpoints!
+            if (h.contains("mssdk") || h.contains("passport") || h.contains("accounts.google.com")) {
+                return false;
+            }
+            for (String blocked : BLOCKED_AD_HOSTS) {
+                if (h.equals(blocked) || h.endsWith("." + blocked)) {
+                    return true;
+                }
+            }
+        }
+        String path = uri.getPath();
+        if (path != null) {
+            String p = path.toLowerCase();
+            if (p.contains("/pagead/") || p.contains("/api/stats/ads") || p.contains("/ptracking") || p.contains("/get_midroll_info")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void injectYouTubeAdBlock(WebView view) {
+        if (view == null) return;
+        String js =
+            "(function(){"
+            + "if(!document.getElementById('pchub-yt-ad')){"
+            + "var st=document.createElement('style');st.id='pchub-yt-ad';"
+            + "st.textContent='ytm-promoted-sparkles-web-renderer,ad-slot-renderer,ytm-companion-slot,ytm-in-feed-ad-layout-renderer,ytm-statement-banner-renderer,.ytp-ad-overlay-container,.ytp-ad-message-container{display:none!important;}';"
+            + "if(document.head)document.head.appendChild(st);}"
+            + "if(!window.__pchubYtAdSkip){window.__pchubYtAdSkip=true;"
+            + "setInterval(function(){"
+            + "var skip=document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');"
+            + "if(skip){try{skip.click();}catch(_){}}"
+            + "var pl=document.querySelector('.html5-video-player.ad-showing');"
+            + "if(pl){var v=pl.querySelector('video');if(v&&v.duration&&isFinite(v.duration)&&v.currentTime<v.duration-0.2){v.muted=true;v.currentTime=v.duration-0.1;}}"
+            + "},450);}"
+            + "})();";
+        view.evaluateJavascript(js, null);
+    }
+
+    private void performTikTokWheelSwipe(final boolean nextVideo) {
+        if (tiktokFrame == null) return;
+        int[] loc = new int[2];
+        tiktokFrame.getLocationOnScreen(loc);
+        final float cx = loc[0] + tiktokFrame.getWidth() * 0.5f;
+        final float h = Math.max(200f, tiktokFrame.getHeight());
+        final float yStart = loc[1] + (nextVideo ? h * 0.76f : h * 0.24f);
+        final float yEnd = loc[1] + (nextVideo ? h * 0.18f : h * 0.80f);
+        final long downTime = SystemClock.uptimeMillis();
+        final int steps = 5;
+        final long stepMs = 22L;
+
+        MotionEvent evDown = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx, yStart, 0);
+        evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        splitRoot.dispatchTouchEvent(evDown);
+        evDown.recycle();
+
+        for (int i = 1; i <= steps; i++) {
+            final int idx = i;
+            uiHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    float t = (float) idx / (float) steps;
+                    float y = yStart + (yEnd - yStart) * t;
+                    long now = SystemClock.uptimeMillis();
+                    MotionEvent mv = MotionEvent.obtain(downTime, now, MotionEvent.ACTION_MOVE, cx, y, 0);
+                    mv.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                    splitRoot.dispatchTouchEvent(mv);
+                    mv.recycle();
+                    if (idx == steps) {
+                        MotionEvent up = MotionEvent.obtain(downTime, now + 8L, MotionEvent.ACTION_UP, cx, yEnd, 0);
+                        up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                        splitRoot.dispatchTouchEvent(up);
+                        up.recycle();
+                    }
+                }
+            }, idx * stepMs);
+        }
     }
 
     private void applyCleanChromeMobileUA(WebSettings s) {
@@ -1153,7 +1265,7 @@ public class MainActivity extends Activity {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request != null && request.getUrl() != null) {
-                    if (isBlockedTrackerHost(request.getUrl().getHost())) {
+                    if (isBlockedAdRequest(request.getUrl())) {
                         return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", null, new ByteArrayInputStream(new byte[0]));
                     }
                 }
@@ -1326,22 +1438,43 @@ public class MainActivity extends Activity {
             + "if(!m){m=document.createElement('meta');m.name='viewport';if(document.head)document.head.appendChild(m);}"
             + "if(m && m.content!==vp)m.content=vp;}"
             + "applyVp();"
-            + "if(!window.__pchubVpLock){window.__pchubVpLock=true;"
-            + "setInterval(applyVp, 600);}"
+            + "if(!window.__pchubVpLock){window.__pchubVpLock=true;setInterval(applyVp, 600);}"
             + "if(location.hostname.indexOf('tiktok.com')>=0){"
             + "if(!document.getElementById('pchub-tt-lite')){"
             + "var st=document.createElement('style');st.id='pchub-tt-lite';"
             + "st.textContent='*{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;scroll-behavior:auto!important;}"
+            + "[class*=\"Marquee\"],[class*=\"marquee\"],[class*=\"MusicDisc\"],[class*=\"AudioDisc\"],[class*=\"music-disc\"]{animation:none!important;}"
             + "a[href*=\"onelink.me\"],[class*=\"OpenApp\"],[class*=\"open-app\"],[data-e2e*=\"open-app\"]{display:none!important;}';"
             + "if(document.head)document.head.appendChild(st);}"
+            + "function dismissNag(){"
+            + "var bodyTxt=document.body?document.body.innerText:'';"
+            + "if(bodyTxt.indexOf('TikTok Lite')>=0||bodyTxt.indexOf('Mở TikTok')>=0||bodyTxt.indexOf('Dùng thử thêm nhiều tính năng')>=0||bodyTxt.indexOf('Get the full app')>=0||bodyTxt.indexOf('Open TikTok')>=0){"
+            + "var btns=document.querySelectorAll('button,[role=\"button\"],div[aria-label],span[aria-label]');"
+            + "for(var i=0;i<btns.length;i++){var b=btns[i];var t=(b.innerText||b.getAttribute('aria-label')||'').trim();"
+            + "if(t==='Để sau'||t==='Not now'||t==='Close'||t==='Đóng'||t==='×'||t==='✕'||(b.getAttribute('aria-label')||'').indexOf('Để sau')>=0){"
+            + "try{b.click();}catch(_){}return;}}"
+            + "var dlgs=document.querySelectorAll('[role=\"dialog\"],[class*=\"Modal\"],[class*=\"modal\"],[class*=\"Popup\"],[class*=\"popup\"]');"
+            + "for(var j=0;j<dlgs.length;j++){var dt=dlgs[j].innerText||'';"
+            + "if(dt.indexOf('TikTok Lite')>=0||dt.indexOf('Mở TikTok')>=0||dt.indexOf('Dùng thử thêm')>=0){dlgs[j].style.display='none';}}"
+            + "if(document.body){document.body.style.overflow='';document.body.style.position='';}"
+            + "}}"
             + "if(!window.__pchubVidGuard){window.__pchubVidGuard=true;"
+            + "try{new MutationObserver(dismissNag).observe(document.documentElement,{childList:true,subtree:true});}catch(_){}"
+            + "var lastAdSkip=0;"
             + "setInterval(function(){"
+            + "dismissNag();"
             + "var vh=window.innerHeight||660;var vids=document.querySelectorAll('video');"
             + "for(var i=0;i<vids.length;i++){var v=vids[i];var rc=v.getBoundingClientRect();"
             + "var vis=(rc.bottom>vh*0.2 && rc.top<vh*0.8);"
             + "if(!vis && !v.paused){try{v.pause();}catch(_){}}"
-            + "if(!vis && v.preload!=='none'){v.preload='none';}}"
-            + "},1100);}}"
+            + "if(!vis && v.preload!=='none'){v.preload='none';}"
+            + "if(vis && Date.now()-lastAdSkip>3000){"
+            + "var card=v.closest('article,[data-e2e=\"recommend-list-item-container\"],div[class*=\"ItemContainer\"]')||v.parentElement;"
+            + "var ct=card?(card.innerText||''):'';"
+            + "if(ct.indexOf('Được tài trợ')>=0||ct.indexOf('Sponsored')>=0){"
+            + "lastAdSkip=Date.now();window.scrollBy(0,vh);"
+            + "var sc=card?card.parentElement:null;if(sc&&sc.scrollHeight>sc.clientHeight)sc.scrollTop+=vh;}}}"
+            + "},700);}}"
             + "})();";
         targetWv.evaluateJavascript(jsOpt, null);
     }

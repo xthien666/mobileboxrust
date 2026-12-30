@@ -27,8 +27,20 @@
     liveActive: false,
     liveLoopId: 0,
     dragStart: null,
-    phoneConnected: false
+    phoneConnected: false,
+    sparkTick: 0,
+    sparkW: 0,
+    sparkH: 0,
+    lastVals: {}
   };
+
+  function setTextCached(id, val) {
+    var s = String(val);
+    if (state.lastVals[id] === s) return;
+    state.lastVals[id] = s;
+    var node = el(id);
+    if (node) node.textContent = s;
+  }
 
   function el(id) { return document.getElementById(id); }
 
@@ -119,24 +131,26 @@
   function renderMetrics(m) {
     if (!m || !m.cpu) return;
     el("liveDot").classList.add("online");
-    el("clockText").textContent = m.time_str || "--:--:--";
-    el("dateText").textContent = (m.weekday ? m.weekday + ", " : "") + (m.date_str || "");
-    el("uptimeText").textContent = "Up " + (m.uptime || "--");
+    setTextCached("clockText", m.time_str || "--:--:--");
+    setTextCached("dateText", (m.weekday ? m.weekday + ", " : "") + (m.date_str || ""));
+    setTextCached("uptimeText", "Up " + (m.uptime || "--"));
 
-    el("cpuVal").textContent = Math.round(m.cpu.percent) + "%";
+    var cpuPct = Math.round(m.cpu.percent);
+    setTextCached("cpuVal", cpuPct + "%");
     var cpuExtra = (m.sensors && m.sensors.cpu_temp_c) ? (" • " + Math.round(m.sensors.cpu_temp_c) + "°C") : "";
-    el("cpuFreq").textContent = (m.cpu.freq_mhz || 0) + " MHz" + cpuExtra;
-    setBar("cpuBar", m.cpu.percent);
+    setTextCached("cpuFreq", (m.cpu.freq_mhz || 0) + " MHz" + cpuExtra);
+    if (state.lastVals._cpuBar !== cpuPct) { state.lastVals._cpuBar = cpuPct; setBar("cpuBar", m.cpu.percent); }
 
-    el("ramVal").textContent = Math.round(m.ram.percent) + "%";
-    el("ramDetail").textContent = m.ram.used_gb + "/" + m.ram.total_gb + " GB";
-    setBar("ramBar", m.ram.percent);
+    var ramPct = Math.round(m.ram.percent);
+    setTextCached("ramVal", ramPct + "%");
+    setTextCached("ramDetail", m.ram.used_gb + "/" + m.ram.total_gb + " GB");
+    if (state.lastVals._ramBar !== ramPct) { state.lastVals._ramBar = ramPct; setBar("ramBar", m.ram.percent); }
 
     var gpuPct = Math.max(0, Math.round(m.gpu.percent || 0));
-    el("gpuVal").textContent = gpuPct + "%";
+    setTextCached("gpuVal", gpuPct + "%");
     var gpuExtra = (m.sensors && m.sensors.gpu_temp_c) ? (" • " + Math.round(m.sensors.gpu_temp_c) + "°C") : "";
-    el("gpuVram").textContent = m.gpu.vram_used_mb + "/" + m.gpu.vram_total_mb + " MB" + gpuExtra;
-    setBar("gpuBar", gpuPct);
+    setTextCached("gpuVram", m.gpu.vram_used_mb + "/" + m.gpu.vram_total_mb + " MB" + gpuExtra);
+    if (state.lastVals._gpuBar !== gpuPct) { state.lastVals._gpuBar = gpuPct; setBar("gpuBar", gpuPct); }
 
     var fpsEl = el("fpsBadge");
     if (fpsEl) {
@@ -214,16 +228,18 @@
       pTag.textContent = "SM-G5700 • " + m.phone.capacity + "%";
       pTag.className = "tag-on";
 
-      if (!state.draggingBright && m.phone.brightness) {
+      if (!state.draggingBright && m.phone.brightness && state.lastVals._bright !== m.phone.brightness) {
+        state.lastVals._bright = m.phone.brightness;
         var bVal = m.phone.brightness;
         el("phoneBrightSlider").value = String(bVal);
-        el("phoneBrightVal").textContent = Math.round((bVal / 255) * 100) + "%";
+        setTextCached("phoneBrightVal", Math.round((bVal / 255) * 100) + "%");
         paintRange(el("phoneBrightSlider"), (bVal / 255) * 100, "#FDE047", "#38BDF8");
       }
-      if (!state.draggingPhoneVol && typeof m.phone.volume === "number") {
+      if (!state.draggingPhoneVol && typeof m.phone.volume === "number" && state.lastVals._pvol !== m.phone.volume) {
+        state.lastVals._pvol = m.phone.volume;
         var pv = m.phone.volume;
         el("phoneVolSlider").value = String(pv);
-        el("phoneVolVal").textContent = pv + "%";
+        setTextCached("phoneVolVal", pv + "%");
         paintRange(el("phoneVolSlider"), pv, "#C084FC", "#F472B6");
       }
     } else {
@@ -245,17 +261,28 @@
       state.historyRam.shift();
       state.historyGpu.shift();
     }
-    drawSparkline();
+    state.sparkTick++;
+    // On SM-G5700 pane mode while TikTok plays, throttle canvas redraws to 10s so Chromium Viz NEVER drops video frames!
+    var inTikTok = isPaneMode && m.phone && m.phone.split_tiktok;
+    if (!inTikTok || (state.sparkTick % 5 === 0)) {
+      drawSparkline();
+    }
   }
+
+  window.addEventListener("resize", function () { state.sparkW = 0; state.sparkH = 0; });
 
   function drawSparkline() {
     var canvas = el("sparkCanvas");
     if (!canvas || !canvas.getContext) return;
-    var rect = canvas.getBoundingClientRect();
-    if (rect.width < 10 || rect.height < 10) return;
-    if (canvas.width !== Math.floor(rect.width) || canvas.height !== Math.floor(rect.height)) {
-      canvas.width = Math.floor(rect.width);
-      canvas.height = Math.floor(rect.height);
+    if (!state.sparkW || !state.sparkH) {
+      var rect = canvas.getBoundingClientRect();
+      if (rect.width < 10 || rect.height < 10) return;
+      state.sparkW = Math.floor(rect.width);
+      state.sparkH = Math.floor(rect.height);
+    }
+    if (canvas.width !== state.sparkW || canvas.height !== state.sparkH) {
+      canvas.width = state.sparkW;
+      canvas.height = state.sparkH;
     }
     var ctx = canvas.getContext("2d");
     var w = canvas.width;
