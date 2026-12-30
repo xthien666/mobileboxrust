@@ -374,11 +374,16 @@ impl PhoneBridge {
 
     fn handle_tracked_devices(&self, list: &str) {
         let mut serial = String::new();
+        let mut has_offline = false;
         for line in list.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 && parts[1] == "device" {
-                serial = parts[0].to_string();
-                break;
+            if parts.len() >= 2 {
+                if parts[1] == "device" {
+                    serial = parts[0].to_string();
+                    break;
+                } else if parts[1] == "offline" {
+                    has_offline = true;
+                }
             }
         }
         if serial.is_empty() {
@@ -388,6 +393,14 @@ impl PhoneBridge {
             if let Ok(mut st) = self.state.lock() {
                 st.connected = false;
                 st.serial.clear();
+            }
+            if has_offline {
+                // Auto-heal ADB "offline" after phone/PC reboot without physically unplugging USB!
+                let me = self.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(2));
+                    let _ = me.adb_run(&["reconnect", "offline"]);
+                });
             }
             return;
         }
@@ -414,7 +427,18 @@ impl PhoneBridge {
         let last_push = self.last_push_ms.lock().map(|v| *v).unwrap_or(0);
         let stale = now_epoch_ms().saturating_sub(last_push) > 18_000;
         let serial = self.state.lock().map(|s| s.serial.clone()).unwrap_or_default();
-        if stale && !serial.is_empty() {
+        if serial.is_empty() {
+            // If phone rebooted while still plugged in, recover any offline ADB transport automatically
+            let out = self.adb_out(&["devices"]).unwrap_or_default();
+            if out.contains("\toffline") {
+                let _ = self.adb_run(&["reconnect", "offline"]);
+            }
+            return;
+        }
+        if stale {
+            let rev = format!("tcp:{}", self.port);
+            let _ = self.adb_run(&["-s", &serial, "reverse", &rev, &rev]);
+            let _ = self.adb_run(&["-s", &serial, "reverse", "tcp:8766", "tcp:8766"]);
             self.read_battery_via_adb(&serial);
         }
     }
@@ -422,14 +446,22 @@ impl PhoneBridge {
     pub fn poll_once_force(&self, force_adb_read: bool) {
         let devices_out = self.adb_out(&["devices"]).unwrap_or_default();
         let mut serial = String::new();
+        let mut has_offline = false;
         for line in devices_out.lines().skip(1) {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 && parts[1] == "device" {
-                serial = parts[0].to_string();
-                break;
+            if parts.len() >= 2 {
+                if parts[1] == "device" {
+                    serial = parts[0].to_string();
+                    break;
+                } else if parts[1] == "offline" {
+                    has_offline = true;
+                }
             }
         }
         if serial.is_empty() {
+            if has_offline {
+                let _ = self.adb_run(&["reconnect", "offline"]);
+            }
             if let Ok(mut last) = self.last_usb_serial.lock() {
                 last.clear();
             }

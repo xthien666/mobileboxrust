@@ -30,7 +30,7 @@ Write-Host "1. Compiling resources (aapt2)..." -ForegroundColor Cyan
 
 Write-Host "2. Compiling Java (javac)..." -ForegroundColor Cyan
 Remove-Item -Recurse -Force "$build\classes\*", "$build\dex\*" -ErrorAction SilentlyContinue
-& javac -source 1.8 -target 1.8 -classpath $platformJar -d "$build\classes" "$root\src\com\pchub\kiosk\MainActivity.java"
+& javac -source 1.8 -target 1.8 -classpath $platformJar -d "$build\classes" "$root\src\com\pchub\kiosk\MainActivity.java" "$root\src\com\pchub\kiosk\BootReceiver.java"
 if ($LASTEXITCODE -ne 0) { throw "javac failed with exit code $LASTEXITCODE" }
 
 Write-Host "3. Converting to DEX (d8)..." -ForegroundColor Cyan
