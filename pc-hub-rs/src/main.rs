@@ -395,11 +395,23 @@ async fn route_tiktok_input(
     if body.action == "next" || body.action == "prev" {
         st.tiktok_audio.flush_for_ms(140);
     }
+    // Primary path: direct WebSocket command into TikTok DOM!
+    // Works 100% even when Brave is hidden off-screen (-2400, 40) behind fullscreen CS2 (zero focus steal)!
+    let cmd_json = serde_json::json!({
+        "action": body.action,
+        "nx": body.nx,
+        "ny": body.ny,
+    })
+    .to_string();
+    if st.tiktok_audio.send_cmd(cmd_json) {
+        return Json(serde_json::json!({ "ok": true, "via": "ws" }));
+    }
+    // Fallback if extension is still loading: Win32 PostMessageW
     let tt = st.tiktok.clone();
     let ok = tokio::task::spawn_blocking(move || tt.send_input(&body.action, body.nx, body.ny))
         .await
         .unwrap_or(false);
-    Json(serde_json::json!({ "ok": ok }))
+    Json(serde_json::json!({ "ok": ok, "via": "win32" }))
 }
 
 async fn route_tiktok_raw(State(st): State<AppState>) -> Response {
@@ -444,20 +456,44 @@ async fn route_tiktok_audio_in(
 }
 
 async fn handle_tiktok_audio_ws(mut socket: WebSocket, audio: TikTokAudioStreamer) {
-    audio.set_ext_connected(true);
-    while let Some(Ok(msg)) = socket.recv().await {
-        match msg {
-            WsMessage::Binary(bin) => {
-                audio.push_ext_pcm(bin.to_vec());
+    let sender_id = audio.register_sender();
+    let mut cmd_rx = audio.subscribe_cmd();
+    loop {
+        if !audio.is_active_sender(sender_id) {
+            // Superseded by a newer WS connection -> close cleanly so 2 tabs can NEVER interleave PCM!
+            let _ = socket.send(WsMessage::Close(None)).await;
+            break;
+        }
+        tokio::select! {
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WsMessage::Binary(bin))) => {
+                        audio.push_ext_pcm(sender_id, bin.to_vec());
+                    }
+                    Some(Ok(WsMessage::Text(txt))) => {
+                        audio.set_ext_info(sender_id, txt.to_string());
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
             }
-            WsMessage::Text(txt) => {
-                audio.set_ext_info(txt.to_string());
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Ok(txt) => {
+                        if audio.is_active_sender(sender_id) {
+                            if socket.send(WsMessage::Text(txt.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
             }
-            WsMessage::Close(_) => break,
-            _ => {}
         }
     }
-    audio.set_ext_connected(false);
+    audio.unregister_sender(sender_id);
 }
 
 async fn route_tiktok_audio(State(st): State<AppState>) -> Response {

@@ -1501,8 +1501,8 @@ public class MainActivity extends Activity {
                 int minBuf = AudioTrack.getMinBufferSize(
                     48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
                 );
-                // Low-latency ~42ms buffer (aligned to 4-byte stereo 16-bit frames) -> snappy & zero bloat!
-                int bufSize = Math.max(minBuf, 8192);
+                // Smooth ~85ms ring buffer + 42ms prefill -> zero underrun/crackle on Snapdragon 617!
+                int bufSize = Math.max(minBuf * 2, 16384);
                 bufSize = (bufSize + 3) & ~3;
                 byte[] pcm = new byte[4096 + 4];
                 byte[] drainBuf = new byte[4096];
@@ -1542,10 +1542,10 @@ public class MainActivity extends Activity {
                                && (n = is.read(pcm, carry, 4096)) > 0) {
                             streamPos += n;
 
-                            // Instant flush on fast Next/Prev OR live-edge catch-up if TCP backlog > 16KB (~85ms)
+                            // Instant flush on fast Next/Prev OR live-edge catch-up if TCP backlog > 24KB (~125ms)
                             int avail = 0;
                             try { avail = is.available(); } catch (Exception ignored) {}
-                            if (tiktokAudioFlushReq || avail > 16384) {
+                            if (tiktokAudioFlushReq || avail > 24576) {
                                 boolean wasExplicitFlush = tiktokAudioFlushReq;
                                 tiktokAudioFlushReq = false;
                                 if (wasExplicitFlush && started) {
@@ -1584,8 +1584,8 @@ public class MainActivity extends Activity {
                                 track.write(pcm, 0, usable);
                                 if (!started) {
                                     prefillBytes += usable;
-                                    // Wait for 1 crisp 21ms frame before play() so startup never underruns/crackles!
-                                    if (prefillBytes >= 4096) {
+                                    // Wait for 1 full 42ms frame (8192B) before play() so startup is silky smooth!
+                                    if (prefillBytes >= 8192) {
                                         track.play();
                                         started = true;
                                     }
@@ -1637,6 +1637,9 @@ public class MainActivity extends Activity {
     }
 
     private void stopTikTokPcStream(final boolean closePcWindow) {
+        if (!closePcWindow && !tiktokStreamRunning && activeStreamConn == null && activeAudioTrack == null) {
+            return;
+        }
         tiktokStreamRunning = false;
         stopTikTokAudioLoop();
         HttpURLConnection c = activeStreamConn;

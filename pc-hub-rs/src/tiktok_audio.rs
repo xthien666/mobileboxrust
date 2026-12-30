@@ -21,12 +21,15 @@ pub struct AudioStreamDiag {
 pub struct TikTokAudioStreamer {
     viewers: Arc<AtomicUsize>,
     ext_conns: Arc<AtomicUsize>,
+    next_sender_id: Arc<AtomicU64>,
+    active_sender_id: Arc<AtomicU64>,
     frames_in: Arc<AtomicU64>,
     last_peak: Arc<AtomicUsize>,
     last_rx_ms: Arc<AtomicU64>,
     suppress_until_ms: Arc<AtomicU64>,
     diag: Arc<Mutex<AudioStreamDiag>>,
     tx: broadcast::Sender<Bytes>,
+    cmd_tx: broadcast::Sender<String>,
 }
 
 pub struct AudioViewerGuard {
@@ -48,21 +51,67 @@ fn now_ms() -> u64 {
 
 impl TikTokAudioStreamer {
     pub fn new(_tiktok: TikTokStreamer) -> Self {
-        // Tight 6-slot broadcast buffer (~128ms max at 21.3ms/chunk) so audio can NEVER build up multi-second lag!
-        let (tx, _) = broadcast::channel(6);
+        // Tight 4-slot broadcast buffer (~170ms max at 42.6ms/chunk) so audio never builds stale lag!
+        let (tx, _) = broadcast::channel(4);
+        let (cmd_tx, _) = broadcast::channel(16);
         Self {
             viewers: Arc::new(AtomicUsize::new(0)),
             ext_conns: Arc::new(AtomicUsize::new(0)),
+            next_sender_id: Arc::new(AtomicU64::new(1)),
+            active_sender_id: Arc::new(AtomicU64::new(0)),
             frames_in: Arc::new(AtomicU64::new(0)),
             last_peak: Arc::new(AtomicUsize::new(0)),
             last_rx_ms: Arc::new(AtomicU64::new(0)),
             suppress_until_ms: Arc::new(AtomicU64::new(0)),
             diag: Arc::new(Mutex::new(AudioStreamDiag {
-                mode: "isolated_browser_bridge (PC silent, Phone-only 48kHz low-latency)".into(),
+                mode: "isolated_browser_bridge (PC silent, single-tab 48kHz)".into(),
                 ..Default::default()
             })),
             tx,
+            cmd_tx,
         }
+    }
+
+    /// Registers a new browser extension WS as the SOLE active audio sender (prevents 2-tab audio interleaving/crackle!).
+    pub fn register_sender(&self) -> u64 {
+        let id = self.next_sender_id.fetch_add(1, Ordering::SeqCst);
+        self.active_sender_id.store(id, Ordering::SeqCst);
+        let cnt = self.ext_conns.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut d) = self.diag.lock() {
+            d.ext_connected = cnt > 0;
+        }
+        id
+    }
+
+    pub fn unregister_sender(&self, id: u64) {
+        let _ = self.active_sender_id.compare_exchange(id, 0, Ordering::SeqCst, Ordering::Relaxed);
+        let cnt = self
+            .ext_conns
+            .try_update(Ordering::SeqCst, Ordering::Relaxed, |v| Some(v.saturating_sub(1)))
+            .map(|old| old.saturating_sub(1))
+            .unwrap_or(0);
+        if let Ok(mut d) = self.diag.lock() {
+            d.ext_connected = cnt > 0;
+        }
+    }
+
+    pub fn is_active_sender(&self, id: u64) -> bool {
+        self.active_sender_id.load(Ordering::Relaxed) == id
+    }
+
+    pub fn is_ext_connected(&self) -> bool {
+        self.ext_conns.load(Ordering::Relaxed) > 0 && self.active_sender_id.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn send_cmd(&self, json_cmd: String) -> bool {
+        if !self.is_ext_connected() {
+            return false;
+        }
+        self.cmd_tx.send(json_cmd).is_ok()
+    }
+
+    pub fn subscribe_cmd(&self) -> broadcast::Receiver<String> {
+        self.cmd_tx.subscribe()
     }
 
     /// Briefly drops trailing in-flight PCM from the previous video right when user scrolls Next/Prev.
@@ -71,29 +120,20 @@ impl TikTokAudioStreamer {
             .store(now_ms().saturating_add(ms), Ordering::Relaxed);
     }
 
-    pub fn set_ext_connected(&self, connected: bool) {
-        let now_cnt = if connected {
-            self.ext_conns.fetch_add(1, Ordering::Relaxed) + 1
-        } else {
-            self.ext_conns
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)))
-                .map(|old| old.saturating_sub(1))
-                .unwrap_or(0)
-        };
-        if let Ok(mut d) = self.diag.lock() {
-            d.ext_connected = now_cnt > 0;
+    pub fn set_ext_info(&self, sender_id: u64, info: String) {
+        if !self.is_active_sender(sender_id) {
+            return;
         }
-    }
-
-    pub fn set_ext_info(&self, info: String) {
         if let Ok(mut d) = self.diag.lock() {
             d.info = info;
         }
     }
 
-    /// Receives isolated 48kHz 16-bit Stereo PCM directly from the Brave TikTok extension
-    /// (PC speakers stay 100% silent for TikTok; CS2/Discord play untouched on PC headset!).
-    pub fn push_ext_pcm(&self, data: Vec<u8>) {
+    /// Receives isolated 48kHz 16-bit Stereo PCM ONLY from the active single-tab sender!
+    pub fn push_ext_pcm(&self, sender_id: u64, data: Vec<u8>) {
+        if !self.is_active_sender(sender_id) {
+            return;
+        }
         // Guarantee strict 4-byte Stereo 16-bit PCM frame alignment!
         let aligned_len = data.len() & !3;
         if aligned_len < 4 {
@@ -122,7 +162,7 @@ impl TikTokAudioStreamer {
     pub fn get_diag(&self) -> AudioStreamDiag {
         let mut d = self.diag.lock().map(|v| v.clone()).unwrap_or_default();
         d.viewers = self.viewers.load(Ordering::Relaxed);
-        d.ext_connected = self.ext_conns.load(Ordering::Relaxed) > 0;
+        d.ext_connected = self.is_ext_connected();
         d.frames_in = self.frames_in.load(Ordering::Relaxed);
         d.peak_amp = self.last_peak.load(Ordering::Relaxed) as u16;
         d

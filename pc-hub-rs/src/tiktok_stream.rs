@@ -6,10 +6,10 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 use windows::core::PCWSTR;
@@ -53,9 +53,17 @@ pub struct TikTokStreamer {
     active: Arc<AtomicBool>,
     viewers: Arc<AtomicUsize>,
     hwnd_raw: Arc<Mutex<isize>>,
+    last_launch_ms: Arc<AtomicU64>,
     status: Arc<Mutex<TikTokStreamStatus>>,
     frame_tx: watch::Sender<Arc<Vec<u8>>>,
     frame_rx: watch::Receiver<Arc<Vec<u8>>>,
+}
+
+fn now_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn wide_null(s: &str) -> Vec<u16> {
@@ -84,6 +92,7 @@ fn find_browser_exe() -> Option<PathBuf> {
 struct EnumCtx {
     best_portrait: isize,
     best_any: isize,
+    all_portraits: Vec<isize>,
 }
 
 unsafe extern "system" fn enum_tiktok_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -102,14 +111,29 @@ unsafe extern "system" fn enum_tiktok_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     let title = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
     if title.contains("tiktok") && !title.contains("pc hub") && !title.contains("antigravity") {
+        let iconic = IsIconic(hwnd).as_bool();
+        if iconic {
+            // Minimized windows have GetClientRect = 0x0 -> still accept so capture worker immediately rescues off-screen!
+            ctx.all_portraits.push(hwnd.0 as isize);
+            if ctx.best_portrait == 0 {
+                ctx.best_portrait = hwnd.0 as isize;
+            }
+            if ctx.best_any == 0 {
+                ctx.best_any = hwnd.0 as isize;
+            }
+            return BOOL(1);
+        }
         let mut rc = RECT::default();
         if GetClientRect(hwnd, &mut rc).is_ok() {
             let w = rc.right - rc.left;
             let h = rc.bottom - rc.top;
             if w >= 200 && h >= 300 {
                 // Strongly prefer our compact portrait --app window (height > width)!
-                if h > w && ctx.best_portrait == 0 {
-                    ctx.best_portrait = hwnd.0 as isize;
+                if h > w {
+                    ctx.all_portraits.push(hwnd.0 as isize);
+                    if ctx.best_portrait == 0 {
+                        ctx.best_portrait = hwnd.0 as isize;
+                    }
                 }
                 if ctx.best_any == 0 {
                     ctx.best_any = hwnd.0 as isize;
@@ -126,9 +150,22 @@ fn find_tiktok_hwnd() -> Option<HWND> {
     let mut ctx = EnumCtx {
         best_portrait: 0,
         best_any: 0,
+        all_portraits: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_tiktok_cb), LPARAM((&mut ctx as *mut EnumCtx) as isize));
+    }
+    // Auto-close any duplicate portrait TikTok window (e.g., Brave crash-restored ghost window!)
+    if ctx.all_portraits.len() > 1 {
+        let keep = ctx.all_portraits[0];
+        for &dup in &ctx.all_portraits[1..] {
+            if dup != 0 && dup != keep {
+                unsafe {
+                    let h = HWND(dup as *mut core::ffi::c_void);
+                    let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
     }
     let chosen = if ctx.best_portrait != 0 {
         ctx.best_portrait
@@ -139,6 +176,22 @@ fn find_tiktok_hwnd() -> Option<HWND> {
         Some(HWND(chosen as *mut core::ffi::c_void))
     } else {
         None
+    }
+}
+
+/// Clears Brave crash-restore session files in our isolated tiktok-pc-profile so Brave NEVER opens 2 duplicate windows!
+fn clear_brave_crash_sessions(profile_dir: &PathBuf) {
+    let def = profile_dir.join("Default");
+    let _ = std::fs::remove_dir_all(def.join("Sessions"));
+    for name in ["Current Session", "Current Tabs", "Last Session", "Last Tabs"] {
+        let _ = std::fs::remove_file(def.join(name));
+    }
+    let prefs_path = def.join("Preferences");
+    if let Ok(txt) = std::fs::read_to_string(&prefs_path) {
+        if txt.contains("\"Crashed\"") {
+            let fixed = txt.replace("\"exit_type\":\"Crashed\"", "\"exit_type\":\"Normal\"");
+            let _ = std::fs::write(&prefs_path, fixed);
+        }
     }
 }
 
@@ -291,8 +344,8 @@ fn capture_window_jpeg_360x640(hwnd: HWND) -> Option<Vec<u8>> {
 const EXT_MANIFEST_JSON: &str = r#"{
   "manifest_version": 3,
   "name": "PC Hub TikTok Isolated Phone Audio",
-  "version": "1.4",
-  "permissions": ["declarativeNetRequest"],
+  "version": "1.5",
+  "permissions": ["declarativeNetRequest", "tabs"],
   "host_permissions": [
     "*://*/*",
     "http://127.0.0.1:8765/*"
@@ -447,6 +500,20 @@ const EXT_RULES_JSON: &str = r#"[
 const EXT_BG_JS: &str = r#"let ws = null;
 let connecting = false;
 let lastInfo = "sw_started";
+let activePort = null;
+
+function dedupTabs(keepTabId) {
+  try {
+    chrome.tabs.query({ url: "*://*.tiktok.com/*" }, (tabs) => {
+      if (!tabs || tabs.length <= 1) return;
+      for (const t of tabs) {
+        if (keepTabId && t.id === keepTabId) continue;
+        if (!keepTabId && t.id === tabs[0].id) continue;
+        try { chrome.tabs.remove(t.id); } catch (_) {}
+      }
+    });
+  } catch (_) {}
+}
 
 function connectWs() {
   if (connecting) return;
@@ -459,10 +526,18 @@ function connectWs() {
       connecting = false;
       try { ws.send(lastInfo); } catch (_) {}
     };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === "string" && activePort) {
+        try {
+          const cmd = JSON.parse(ev.data);
+          activePort.postMessage({ cmd });
+        } catch (_) {}
+      }
+    };
     ws.onclose = () => {
       connecting = false;
       ws = null;
-      setTimeout(connectWs, 1200);
+      setTimeout(connectWs, 1000);
     };
     ws.onerror = () => {
       connecting = false;
@@ -470,7 +545,7 @@ function connectWs() {
     };
   } catch (_) {
     connecting = false;
-    setTimeout(connectWs, 1500);
+    setTimeout(connectWs, 1200);
   }
 }
 
@@ -484,14 +559,26 @@ function b64ToBytes(b64) {
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "pchub-pcm") return;
+  // Strictly allow ONLY ONE active TikTok tab/port -> ZERO 2-tab audio interleaving crackle!
+  if (activePort && activePort !== port) {
+    try { activePort.disconnect(); } catch (_) {}
+  }
+  activePort = port;
+  const tabId = port.sender && port.sender.tab ? port.sender.tab.id : null;
+  dedupTabs(tabId);
   connectWs();
+
+  port.onDisconnect.addListener(() => {
+    if (activePort === port) activePort = null;
+  });
+
   port.onMessage.addListener((msg) => {
+    if (port !== activePort) return;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       connectWs();
       return;
     }
     if (msg && msg.pcm) {
-      // Drop stale chunks if WS send buffer has >16KB (~85ms) queued so audio never drifts behind video!
       if (ws.bufferedAmount > 16384) return;
       try {
         const u8 = b64ToBytes(msg.pcm);
@@ -525,10 +612,102 @@ const EXT_CONTENT_JS: &str = r#"(function () {
   var anyPlaying = false;
   var silentRun = 0;
 
+  function getCenterVideo() {
+    var vids = document.querySelectorAll("video");
+    if (!vids.length) return null;
+    var best = null;
+    var bestScore = -1e9;
+    var midY = (window.innerHeight || 760) * 0.5;
+    for (var i = 0; i < vids.length; i++) {
+      var v = vids[i];
+      var r = v.getBoundingClientRect();
+      if (r.width < 60 || r.height < 60) continue;
+      var cy = (r.top + r.bottom) * 0.5;
+      var score = -Math.abs(cy - midY) + (v.paused ? 0 : 120);
+      if (score > bestScore) { bestScore = score; best = v; }
+    }
+    return best || vids[0];
+  }
+
+  function handleRemoteCmd(cmd) {
+    if (!cmd || !cmd.action) return;
+    var act = cmd.action;
+    if (act === "next" || act === "prev") {
+      var isNext = (act === "next");
+      var key = isNext ? "ArrowDown" : "ArrowUp";
+      var kc = isNext ? 40 : 38;
+      // 1. Prefer TikTok's own native Feed Up/Down button if present
+      try {
+        var sel = isNext
+          ? 'button[data-e2e="arrow-right"], button[aria-label*="Go to next" i], button[aria-label*="next video" i]'
+          : 'button[data-e2e="arrow-left"], button[aria-label*="Go to previous" i], button[aria-label*="previous video" i]';
+        var btn = document.querySelector(sel);
+        if (btn && !btn.disabled) {
+          btn.click();
+          return;
+        }
+      } catch (_) {}
+      // 2. Dispatch keyboard ArrowDown/ArrowUp + Wheel directly in DOM (works 100% off-screen!)
+      var kev = { key: key, code: key, keyCode: kc, which: kc, bubbles: true, cancelable: true };
+      try { window.dispatchEvent(new KeyboardEvent("keydown", kev)); } catch (_) {}
+      try { document.dispatchEvent(new KeyboardEvent("keydown", kev)); } catch (_) {}
+      try { window.dispatchEvent(new WheelEvent("wheel", { deltaY: isNext ? 600 : -600, bubbles: true, cancelable: true })); } catch (_) {}
+      return;
+    }
+    if (act === "play_pause") {
+      var v = getCenterVideo();
+      if (v) {
+        if (v.paused) {
+          v.play().catch(function () {});
+          anyPlaying = true;
+        } else {
+          v.pause();
+          anyPlaying = false;
+        }
+      }
+      return;
+    }
+    if (act === "like") {
+      try {
+        var likeBtn = document.querySelector('[data-e2e="like-icon"], [data-e2e="browse-like-icon"], button[aria-label*="Like video" i]');
+        if (likeBtn) { likeBtn.click(); return; }
+      } catch (_) {}
+      try {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "l", code: "KeyL", keyCode: 76, which: 76, bubbles: true }));
+      } catch (_) {}
+      return;
+    }
+    if (act === "tap") {
+      var w = window.innerWidth || 430;
+      var h = window.innerHeight || 768;
+      var x = Math.max(2, Math.min(w - 2, Math.round((cmd.nx != null ? cmd.nx : 0.5) * w)));
+      var y = Math.max(2, Math.min(h - 2, Math.round((cmd.ny != null ? cmd.ny : 0.5) * h)));
+      var el = document.elementFromPoint(x, y);
+      if (el) {
+        var interactive = el.closest && el.closest("button, a, input, [role='button'], [data-e2e]");
+        var isPlayerArea = el.tagName === "VIDEO" || (el.closest && el.closest("[class*='Video'], [class*='Player'], [data-e2e='feed-video']"));
+        if (interactive && !isPlayerArea) {
+          try { interactive.click(); } catch (_) {}
+        } else {
+          var v2 = getCenterVideo();
+          if (v2) {
+            if (v2.paused) { v2.play().catch(function () {}); anyPlaying = true; }
+            else { v2.pause(); anyPlaying = false; }
+          } else {
+            try { el.click(); } catch (_) {}
+          }
+        }
+      }
+    }
+  }
+
   function ensurePort() {
     if (port) return port;
     try {
       port = chrome.runtime.connect({ name: "pchub-pcm" });
+      port.onMessage.addListener(function (msg) {
+        if (msg && msg.cmd) handleRemoteCmd(msg.cmd);
+      });
       port.onDisconnect.addListener(function () {
         port = null;
         setTimeout(ensurePort, 800);
@@ -558,9 +737,9 @@ const EXT_CONTENT_JS: &str = r#"(function () {
     try {
       var AC = window.AudioContext || window.webkitAudioContext;
       ctx = new AC({ sampleRate: 48000, latencyHint: "interactive" });
-      // Low-latency 1024-frame (~21.3ms) Stereo PCM -> bg.js -> WebSocket -> Phone!
+      // Smooth 2048-frame (42.6ms) Stereo PCM -> zero main-thread startup jitter, snappy flush on Next!
       // CRITICAL: Connect output to zeroGain (gain = 0.0) -> PC SPEAKERS / CS2 HEADSET STAY 100% SILENT!!
-      proc = ctx.createScriptProcessor(1024, 2, 2);
+      proc = ctx.createScriptProcessor(2048, 2, 2);
       zeroGain = ctx.createGain();
       zeroGain.gain.value = 0.0;
       proc.connect(zeroGain);
@@ -595,9 +774,8 @@ const EXT_CONTENT_JS: &str = r#"(function () {
         } else {
           silentRun++;
         }
-        // Stream continuous steady 21.3ms clock while playing (including brief pauses between words!)
-        // so Android AudioTrack NEVER underruns or crackles! Stop only after ~400ms of full pause.
-        if (anyPlaying || pk > 2 || silentRun <= 18) {
+        // Stream continuous steady 42.6ms clock ONLY while playing (stops cleanly within ~120ms when paused!)
+        if (anyPlaying || pk > 2 || silentRun <= 3) {
           packetsSent++;
           lastSendMs = now;
           try {
@@ -729,6 +907,7 @@ impl TikTokStreamer {
             active: Arc::new(AtomicBool::new(false)),
             viewers: Arc::new(AtomicUsize::new(0)),
             hwnd_raw: Arc::new(Mutex::new(0)),
+            last_launch_ms: Arc::new(AtomicU64::new(0)),
             status: Arc::new(Mutex::new(TikTokStreamStatus {
                 message: "Chưa bật TikTok PC Stream.".into(),
                 ..Default::default()
@@ -761,9 +940,21 @@ impl TikTokStreamer {
         self.active.store(true, Ordering::SeqCst);
         let mut hwnd = find_tiktok_hwnd();
         if hwnd.is_none() && launch_if_missing {
+            let now = now_ms_u64();
+            let prev_launch = self.last_launch_ms.load(Ordering::Relaxed);
+            if now.saturating_sub(prev_launch) < 5500 {
+                // Cooldown prevents 2 rapid /api/tiktok/start calls from opening 2 duplicate Brave windows!
+                if let Ok(mut st) = self.status.lock() {
+                    st.active = true;
+                    st.message = "Đang khởi động cửa sổ TikTok trên PC...".into();
+                }
+                return self.get_status();
+            }
             if let Some(browser) = find_browser_exe() {
+                self.last_launch_ms.store(now, Ordering::SeqCst);
                 let profile_dir = self.data_dir.join("tiktok-pc-profile");
                 let _ = std::fs::create_dir_all(&profile_dir);
+                clear_brave_crash_sessions(&profile_dir);
                 let ext_dir = ensure_audio_extension(&self.data_dir);
                 let user_data_arg = format!("--user-data-dir={}", profile_dir.display());
                 let ext_arg = format!("--load-extension={}", ext_dir.display());
@@ -774,6 +965,8 @@ impl TikTokStreamer {
                         "--window-position=1420,40",
                         "--no-first-run",
                         "--no-default-browser-check",
+                        "--disable-session-crashed-bubble",
+                        "--hide-crash-restore-bubble",
                         "--autoplay-policy=no-user-gesture-required",
                         "--disable-backgrounding-occluded-windows",
                         "--disable-renderer-backgrounding",
