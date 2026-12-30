@@ -303,7 +303,6 @@ unsafe fn run_capture_session(
     }
 
     let bytes_per_frame = src_ch * (bits / 8).max(1) as usize;
-    let silence_20ms = Bytes::from(vec![0u8; 3840]); // 20ms of 48kHz stereo 16-bit PCM
 
     while viewers.load(Ordering::Relaxed) > 0 && tiktok.is_active() {
         if !is_process_loopback && tiktok.current_pid() != 0 {
@@ -361,9 +360,7 @@ unsafe fn run_capture_session(
             let _ = capture.ReleaseBuffer(num_frames);
         }
         if !had_data {
-            // Keep USB AudioTrack fed smoothly during pauses/silence so Android AudioTrack never underruns
-            let _ = tx.send(silence_20ms.clone());
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(5));
         }
     }
     let _ = client.Stop();
