@@ -21,9 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, REGISTER_NOTIFICATION_FLAGS, SW_SHOWNORMAL,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION,
+    WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_WTSSESSION_CHANGE,
+    WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 // GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47}
@@ -248,6 +248,24 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
             }
             return LRESULT(1);
+        }
+        WM_QUERYENDSESSION => {
+            // Windows is shutting down or restarting -> put SM-G5700 display to deep sleep cleanly!
+            if AUTO_SLEEP_PHONE.load(Ordering::Relaxed) {
+                kvm_bridge::exit_phone();
+                if let Some(ph) = PHONE_HANDLE.get() {
+                    ph.sleep_screen_for_shutdown();
+                }
+            }
+            return LRESULT(1);
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 && AUTO_SLEEP_PHONE.load(Ordering::Relaxed) {
+                if let Some(ph) = PHONE_HANDLE.get() {
+                    ph.sleep_screen_for_shutdown();
+                }
+            }
+            return LRESULT(0);
         }
         WM_DESTROY => {
             PostQuitMessage(0);

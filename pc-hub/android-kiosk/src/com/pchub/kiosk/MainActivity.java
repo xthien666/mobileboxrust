@@ -10,27 +10,34 @@ import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.text.TextUtils;
+import android.hardware.Camera;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -52,6 +59,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -59,6 +68,10 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
 import java.net.URLDecoder;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
 
 public class MainActivity extends Activity {
     private static final String HUB_USB = "http://127.0.0.1:8765/?layout=pane";
@@ -70,6 +83,8 @@ public class MainActivity extends Activity {
 
     private LinearLayout splitRoot;
     private WebView webHub;
+    private View centerDivider;
+    private LinearLayout zone3Pane;
     private WebView webApp;
     private FrameLayout zone3Container;
     private EditText urlBar;
@@ -84,6 +99,32 @@ public class MainActivity extends Activity {
     private Button mediaPlayBtn;
     private boolean mediaDeckVisible = false;
     private boolean mediaIsPlaying = false;
+
+    // 3-Page Swipeable Zone 3 Deck: 0 = Web/YT, 1 = TikTok (9:16 true ratio), 2 = Media & Cam
+    private int zone3Page = 0;
+    private FrameLayout tiktokPage;
+    private FrameLayout tiktokFrame;
+    private WebView webTikTok;
+    private boolean tiktokLoaded = false;
+    private boolean tiktokUse916 = true;
+    private Button tiktokRatioBtn;
+    private int lastCamPreviewW = 640;
+    private int lastCamPreviewH = 480;
+    private int lastCamOrient = 0;
+
+    // Embedded In-Zone-3 Hardware Camera (serialized on dedicated thread -> zero race/crash!)
+    private FrameLayout cameraPane;
+    private TextureView cameraTexture;
+    private TextView cameraStatusTxt;
+    private Button cameraSwitchBtn;
+    private Camera activeCamera;
+    private HandlerThread cameraThread;
+    private Handler cameraHandler;
+    private final Object cameraLock = new Object();
+    private volatile boolean cameraVisible = false;
+    private volatile int currentCameraFacing = Camera.CameraInfo.CAMERA_FACING_FRONT;
+    private volatile boolean takingPicture = false;
+    private volatile SurfaceTexture pendingSurface = null;
 
     private View customVideoView;
     private WebChromeClient.CustomViewCallback customVideoCallback;
@@ -222,16 +263,16 @@ public class MainActivity extends Activity {
         splitRoot.addView(webHub);
 
         // Cosmic vertical divider
-        View divider = new View(this);
-        divider.setBackgroundColor(Color.parseColor("#4C1D95"));
-        divider.setLayoutParams(new LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT));
-        splitRoot.addView(divider);
+        centerDivider = new View(this);
+        centerDivider.setBackgroundColor(Color.parseColor("#4C1D95"));
+        centerDivider.setLayoutParams(new LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT));
+        splitRoot.addView(centerDivider);
 
-        // ===== RIGHT PANE (44%): LOCKED-IN ZONE 3 (YOUTUBE / WEB / MESSENGER) =====
-        LinearLayout zone3 = new LinearLayout(this);
-        zone3.setOrientation(LinearLayout.VERTICAL);
-        zone3.setBackgroundColor(Color.parseColor("#06091A"));
-        zone3.setLayoutParams(new LinearLayout.LayoutParams(
+        // ===== RIGHT PANE (44%): LOCKED-IN ZONE 3 (YOUTUBE / WEB / MESSENGER / CAMERA) =====
+        zone3Pane = new LinearLayout(this);
+        zone3Pane.setOrientation(LinearLayout.VERTICAL);
+        zone3Pane.setBackgroundColor(Color.parseColor("#06091A"));
+        zone3Pane.setLayoutParams(new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.MATCH_PARENT, 44f
         ));
 
@@ -246,18 +287,26 @@ public class MainActivity extends Activity {
         ));
 
         bar.addView(makeToolBtn("YT", Color.parseColor("#F87171"), Color.parseColor("#FCA5A5"), new View.OnClickListener() {
-            @Override public void onClick(View v) { showMediaDeck(false); loadZone3("https://m.youtube.com"); }
+            @Override public void onClick(View v) { closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://m.youtube.com"); }
         }));
         bar.addView(makeToolBtn("Web", Color.parseColor("#38BDF8"), Color.parseColor("#7DD3FC"), new View.OnClickListener() {
-            @Override public void onClick(View v) { showMediaDeck(false); loadZone3("https://www.google.com"); }
+            @Override public void onClick(View v) { closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://www.google.com"); }
         }));
         bar.addView(makeToolBtn("Mess", Color.parseColor("#60A5FA"), Color.parseColor("#93C5FD"), new View.OnClickListener() {
-            @Override public void onClick(View v) { showMediaDeck(false); loadZone3("https://www.messenger.com"); }
+            @Override public void onClick(View v) { closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://www.messenger.com"); }
         }));
         bar.addView(makeToolBtn("◁", Color.parseColor("#475569"), Color.parseColor("#E2E8F0"), new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (mediaDeckVisible) {
-                    showMediaDeck(false);
+                if (cameraVisible) {
+                    closeEmbeddedCamera();
+                } else if (zone3Page == 2) {
+                    switchZone3Page(0, 1);
+                } else if (zone3Page == 1) {
+                    if (webTikTok != null && webTikTok.canGoBack()) {
+                        webTikTok.goBack();
+                    } else {
+                        switchZone3Page(0, 1);
+                    }
                 } else if (customVideoView != null && customVideoCallback != null) {
                     customVideoCallback.onCustomViewHidden();
                 } else if (webApp.canGoBack()) {
@@ -266,7 +315,13 @@ public class MainActivity extends Activity {
             }
         }));
         bar.addView(makeToolBtn("↻", Color.parseColor("#475569"), Color.parseColor("#E2E8F0"), new View.OnClickListener() {
-            @Override public void onClick(View v) { webApp.reload(); }
+            @Override public void onClick(View v) {
+                if (zone3Page == 1 && webTikTok != null) {
+                    webTikTok.reload();
+                } else {
+                    webApp.reload();
+                }
+            }
         }));
 
         urlBar = new EditText(this);
@@ -304,16 +359,19 @@ public class MainActivity extends Activity {
         });
         bar.addView(urlBar);
 
-        // Quick 1-tap toggle button for swipeable Right Page (PC Media + Camera + Lock)
+        // Quick 1-tap cycle button for swipeable Zone 3 tasks (Web -> TikTok -> Media)
         mediaTabBtn = makeToolBtn("♪", Color.parseColor("#C084FC"), Color.parseColor("#E9D5FF"), new View.OnClickListener() {
-            @Override public void onClick(View v) { showMediaDeck(!mediaDeckVisible); }
+            @Override public void onClick(View v) {
+                closeEmbeddedCamera();
+                switchZone3Page(zone3Page == 2 ? 0 : 2, zone3Page == 2 ? 1 : -1);
+            }
         });
         ((LinearLayout.LayoutParams) mediaTabBtn.getLayoutParams()).setMargins(0, 0, 0, 0);
         bar.addView(mediaTabBtn);
 
-        zone3.addView(bar);
+        zone3Pane.addView(bar);
 
-        // Zone 3 Swipeable Container: Page 0 = Locked WebView, Swipe Right -> Page 1 = Media & Camera Panel!
+        // Zone 3 Swipeable 3-Page Container: Page 0 = Web/YT, Page 1 = TikTok (9:16), Page 2 = Media & Camera
         zone3Container = new SwipeableZone3Layout(this);
         zone3Container.setBackgroundColor(Color.parseColor("#040612"));
         zone3Container.setLayoutParams(new LinearLayout.LayoutParams(
@@ -328,15 +386,30 @@ public class MainActivity extends Activity {
         configureZone3WebView(webApp);
         zone3Container.addView(webApp);
 
-        // Page 1: Spacious Cosmic Media & Camera Panel (swiped right from Zone 3!)
+        // Page 1: True 9:16 TikTok Container strictly inside Zone 3 (NEVER exits PC Hub!)
+        tiktokPage = buildTikTok916Page();
+        tiktokPage.setVisibility(View.GONE);
+        zone3Container.addView(tiktokPage, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        // Page 2: Spacious Cosmic Media & Camera Panel
         mediaDeckView = buildMediaDeckPanel();
         mediaDeckView.setVisibility(View.GONE);
         zone3Container.addView(mediaDeckView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
-        zone3.addView(zone3Container);
-        splitRoot.addView(zone3);
+        // Embedded Native Hardware Camera strictly locked INSIDE Zone 3 (true undistorted aspect ratio!)
+        cameraPane = buildEmbeddedCameraPane();
+        cameraPane.setVisibility(View.GONE);
+        zone3Container.addView(cameraPane, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        zone3Pane.addView(zone3Container);
+
+        splitRoot.addView(zone3Pane);
 
         root.addView(splitRoot);
 
@@ -372,9 +445,44 @@ public class MainActivity extends Activity {
 
         loadHubFromIntent(getIntent());
         webApp.loadUrl(DEFAULT_ZONE3_URL);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            applyMultiWindowLayout(isInMultiWindowMode());
+        }
         startKvmClient();
         startTelemetryReporter();
         setupClipboardSync();
+    }
+
+    private void applyMultiWindowLayout(boolean inSplit) {
+        if (webHub == null || zone3Pane == null || centerDivider == null) return;
+        LinearLayout.LayoutParams hubLp = (LinearLayout.LayoutParams) webHub.getLayoutParams();
+        if (inSplit) {
+            closeEmbeddedCamera();
+            centerDivider.setVisibility(View.GONE);
+            zone3Pane.setVisibility(View.GONE);
+            hubLp.weight = 100f;
+        } else {
+            centerDivider.setVisibility(View.VISIBLE);
+            zone3Pane.setVisibility(View.VISIBLE);
+            hubLp.weight = 56f;
+        }
+        webHub.setLayoutParams(hubLp);
+        splitRoot.requestLayout();
+    }
+
+    @Override
+    public void onMultiWindowModeChanged(boolean isInMultiWindowMode, Configuration newConfig) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig);
+        applyMultiWindowLayout(isInMultiWindowMode);
+        applyImmersiveMode();
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onMultiWindowModeChanged(boolean isInMultiWindowMode) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode);
+        applyMultiWindowLayout(isInMultiWindowMode);
+        applyImmersiveMode();
     }
 
     private void configureHubWebView(WebView wv) {
@@ -456,8 +564,10 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (url != null && url.startsWith("http") && !urlBar.hasFocus()) {
+                if (view == webApp && url != null && url.startsWith("http") && !urlBar.hasFocus()) {
                     urlBar.setText(url.replace("https://", "").replace("http://", ""));
+                } else if (view == webTikTok) {
+                    injectTikTokViewport();
                 }
                 applyImmersiveMode();
             }
@@ -465,6 +575,13 @@ public class MainActivity extends Activity {
 
         // LOCKED-IN VIDEO FULLSCREEN: Keep YouTube fullscreen video trapped INSIDE Zone 3 only!
         wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public android.graphics.Bitmap getDefaultVideoPoster() {
+                android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
+                bmp.eraseColor(Color.BLACK);
+                return bmp;
+            }
+
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -506,11 +623,19 @@ public class MainActivity extends Activity {
     private boolean interceptZone3Url(WebView view, String url) {
         if (url == null) return true;
         String low = url.toLowerCase();
+        // Block Play Store / App Store hijack redirects (e.g., TikTok "Open App" auto-redirect)
+        if (low.contains("play.google.com/store") || low.contains("onelink.me")
+            || low.contains("apps.apple.com") || low.contains(".app.link/")) {
+            return true;
+        }
         if (low.startsWith("http://") || low.startsWith("https://")) {
             return false; // Stay inside Zone 3 WebView!
         }
-        // If site tries to escape via intent://, extract browser_fallback_url and stay inside Zone 3!
+        // If site tries to escape via intent://, extract safe http fallback (NEVER Play Store or TikTok hijack!)
         if (low.startsWith("intent://")) {
+            if (view == webTikTok) {
+                return true; // Keep TikTok strictly inside Zone 3 9:16 player!
+            }
             int idx = url.indexOf("browser_fallback_url=");
             if (idx >= 0) {
                 String rest = url.substring(idx + "browser_fallback_url=".length());
@@ -518,14 +643,16 @@ public class MainActivity extends Activity {
                 if (end >= 0) rest = rest.substring(0, end);
                 try {
                     String decoded = URLDecoder.decode(rest, "UTF-8");
-                    if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
+                    String decLow = decoded.toLowerCase();
+                    if ((decLow.startsWith("http://") || decLow.startsWith("https://"))
+                        && !decLow.contains("play.google.com/store")) {
                         view.loadUrl(decoded);
                     }
                 } catch (Exception ignored) {}
             }
             return true; // Block external app launch!
         }
-        // Block ALL external schemes (vnd.youtube://, market://, fb://, tel:, etc.)
+        // Block ALL external schemes (vnd.youtube://, market://, fb://, snssdk://, tel:, etc.)
         return true;
     }
 
@@ -547,6 +674,8 @@ public class MainActivity extends Activity {
         uiHandler.post(new Runnable() {
             @Override
             public void run() {
+                closeEmbeddedCamera();
+                showMediaDeck(false);
                 if (customVideoView != null && customVideoCallback != null) {
                     customVideoCallback.onCustomViewHidden();
                 }
@@ -723,7 +852,11 @@ public class MainActivity extends Activity {
                         break;
                     }
                     case 'R': { // Right click -> Back inside Zone 3
-                        if (customVideoView != null && customVideoCallback != null) {
+                        if (cameraVisible) {
+                            closeEmbeddedCamera();
+                        } else if (zone3Page != 0) {
+                            switchZone3Page(0, 1);
+                        } else if (customVideoView != null && customVideoCallback != null) {
                             customVideoCallback.onCustomViewHidden();
                         } else if (webApp.canGoBack()) {
                             webApp.goBack();
@@ -752,7 +885,8 @@ public class MainActivity extends Activity {
                                     urlBar.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, kc, 0));
                                 }
                             } else {
-                                WebView target = (cursorView.cx < webHub.getWidth()) ? webHub : webApp;
+                                WebView activeZ3 = (zone3Page == 1 && webTikTok != null) ? webTikTok : webApp;
+                                WebView target = (cursorView.cx < webHub.getWidth()) ? webHub : activeZ3;
                                 if (kc == KeyEvent.KEYCODE_DEL) {
                                     String jsDel =
                                         "(function(){var el=document.activeElement;"
@@ -797,7 +931,8 @@ public class MainActivity extends Activity {
                                 int end = Math.max(s, e);
                                 urlBar.getEditableText().replace(start, end, rest);
                             } else {
-                                WebView target = (cursorView.cx < webHub.getWidth()) ? webHub : webApp;
+                                WebView activeZ3 = (zone3Page == 1 && webTikTok != null) ? webTikTok : webApp;
+                                WebView target = (cursorView.cx < webHub.getWidth()) ? webHub : activeZ3;
                                 String jsIns =
                                     "(function(t){var el=document.activeElement;"
                                     + "if(!el||el===document.body||el===document.documentElement){"
@@ -858,7 +993,8 @@ public class MainActivity extends Activity {
                                     int e = Math.max(0, urlBar.getSelectionEnd());
                                     urlBar.getEditableText().replace(Math.min(s, e), Math.max(s, e), text);
                                 } else {
-                                    WebView target = (cursorView.cx < webHub.getWidth()) ? webHub : webApp;
+                                    WebView activeZ3 = (zone3Page == 1 && webTikTok != null) ? webTikTok : webApp;
+                                WebView target = (cursorView.cx < webHub.getWidth()) ? webHub : activeZ3;
                                     String jsPaste =
                                         "(function(t){var el=document.activeElement;"
                                         + "if(!el||el===document.body||el===document.documentElement){"
@@ -891,15 +1027,203 @@ public class MainActivity extends Activity {
                         }
                         break;
                     }
-                    case 'A': { // Open native Android app (e.g. stock Camera)
+                    case 'A': { // Open native embedded Camera inside Zone 3
                         if ("camera".equalsIgnoreCase(rest.trim())) {
                             openStockCamera();
                         }
                         break;
                     }
+                    case 'T': { // Toggle TikTok 9:16 page strictly inside Zone 3 (NEVER exits PC Hub!)
+                        boolean open = rest.trim().equals("1");
+                        closeEmbeddedCamera();
+                        switchZone3Page(open ? 1 : 0, open ? -1 : 1);
+                        break;
+                    }
                 }
             }
         });
+    }
+
+    private int getWebViewMajorVersion() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo("com.google.android.webview", 0);
+            if (pi != null && pi.versionName != null) {
+                String[] parts = pi.versionName.split("\\.");
+                if (parts.length > 0) return Integer.parseInt(parts[0]);
+            }
+        } catch (Exception ignored) {}
+        return 70;
+    }
+
+    private FrameLayout buildTikTok916Page() {
+        FrameLayout outer = new FrameLayout(this);
+        outer.setBackgroundColor(Color.parseColor("#040612"));
+        outer.setClickable(true);
+
+        // True 9:16 portrait container centered inside Zone 3!
+        tiktokFrame = new FrameLayout(this);
+        tiktokFrame.setBackgroundColor(Color.BLACK);
+        GradientDrawable frameBg = new GradientDrawable();
+        frameBg.setColor(Color.BLACK);
+        frameBg.setStroke(dp(1), Color.parseColor("#334155"));
+        tiktokFrame.setBackground(frameBg);
+        FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        );
+        flp.gravity = Gravity.CENTER;
+        tiktokFrame.setLayoutParams(flp);
+
+        webTikTok = new WebView(this);
+        webTikTok.setBackgroundColor(Color.BLACK);
+        webTikTok.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+        configureZone3WebView(webTikTok);
+        tiktokFrame.addView(webTikTok);
+        outer.addView(tiktokFrame);
+
+        // Auto-size tiktokFrame to exact 9:16 ratio on layout!
+        outer.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                applyTikTokAspectRatio(r - l, b - t);
+            }
+        });
+
+        // Floating 9:16 / Full aspect-ratio toggle pill at top-right of TikTok page
+        tiktokRatioBtn = makeToolBtn("9:16", Color.parseColor("#F472B6"), Color.parseColor("#FCE7F3"), new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                tiktokUse916 = !tiktokUse916;
+                tiktokRatioBtn.setText(tiktokUse916 ? "9:16" : "Full");
+                applyTikTokAspectRatio(outer.getWidth(), outer.getHeight());
+            }
+        });
+        FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(22)
+        );
+        rlp.gravity = Gravity.TOP | Gravity.END;
+        rlp.setMargins(0, dp(6), dp(6), 0);
+        outer.addView(tiktokRatioBtn, rlp);
+
+        // If device still runs legacy Chromium < 80, show helpful 1-tap Play Store WebView update bar!
+        int wvMajor = getWebViewMajorVersion();
+        if (wvMajor < 80) {
+            LinearLayout warn = new LinearLayout(this);
+            warn.setOrientation(LinearLayout.HORIZONTAL);
+            warn.setGravity(Gravity.CENTER_VERTICAL);
+            warn.setPadding(dp(7), dp(4), dp(7), dp(4));
+            GradientDrawable wBg = new GradientDrawable();
+            wBg.setColor(Color.parseColor("#DD1E1B4B"));
+            wBg.setCornerRadius(dp(8));
+            wBg.setStroke(dp(1), Color.parseColor("#FDE047"));
+            warn.setBackground(wBg);
+
+            TextView wt = new TextView(this);
+            wt.setText("WebView " + wvMajor + " cũ → cập nhật để xem TikTok");
+            wt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+            wt.setTextColor(Color.parseColor("#FEF08A"));
+            wt.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            warn.addView(wt);
+
+            Button upd = makeToolBtn("Cập nhật", Color.parseColor("#34D399"), Color.parseColor("#A7F3D0"), new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    try {
+                        Intent it = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.webview"));
+                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(it);
+                    } catch (Exception ignored) {}
+                }
+            });
+            ((LinearLayout.LayoutParams) upd.getLayoutParams()).setMargins(dp(4), 0, 0, 0);
+            warn.addView(upd);
+
+            FrameLayout.LayoutParams wlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            wlp.gravity = Gravity.BOTTOM;
+            wlp.setMargins(dp(6), 0, dp(6), dp(6));
+            outer.addView(warn, wlp);
+        }
+
+        return outer;
+    }
+
+    private void injectTikTokViewport() {
+        if (webTikTok == null) return;
+        float density = Math.max(1f, getResources().getDisplayMetrics().density);
+        int wPx = tiktokFrame != null && tiktokFrame.getWidth() > 0 ? tiktokFrame.getWidth() : dp(185);
+        float wDp = wPx / density;
+        float scale = Math.max(0.42f, Math.min(1.0f, wDp / 375.0f));
+        String scaleStr = String.format(java.util.Locale.US, "%.3f", scale);
+        String jsVp =
+            "(function(){"
+            + "var m=document.querySelector('meta[name=\"viewport\"]');"
+            + "if(!m){m=document.createElement('meta');m.name='viewport';if(document.head)document.head.appendChild(m);}"
+            + "if(m)m.content='width=375,initial-scale=" + scaleStr + ",minimum-scale=" + scaleStr + ",maximum-scale=1.0,user-scalable=no';"
+            + "})();";
+        webTikTok.evaluateJavascript(jsVp, null);
+    }
+
+    private void applyTikTokAspectRatio(int outerW, int outerH) {
+        if (tiktokFrame == null || outerW <= 0 || outerH <= 0) return;
+        int targetW = tiktokUse916 ? Math.min(outerW, Math.round(outerH * 9.0f / 16.0f)) : outerW;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) tiktokFrame.getLayoutParams();
+        if (lp.width != targetW || lp.height != outerH) {
+            lp.width = targetW;
+            lp.height = outerH;
+            lp.gravity = Gravity.CENTER;
+            tiktokFrame.setLayoutParams(lp);
+        }
+        if (webTikTok != null) {
+            int scalePct = Math.max(85, Math.min(200, Math.round((targetW * 100.0f) / 375.0f)));
+            webTikTok.setInitialScale(scalePct);
+            uiHandler.postDelayed(new Runnable() {
+                @Override public void run() { injectTikTokViewport(); }
+            }, 120);
+        }
+    }
+
+    private void updateStripIndicators() {
+        if (mediaTabBtn != null) {
+            mediaTabBtn.setText(zone3Page == 2 ? "Web" : (mediaIsPlaying ? "▶" : "♪"));
+        }
+    }
+
+    private void switchZone3Page(int targetPage, int slideDir) {
+        if (targetPage < 0 || targetPage > 2) return;
+        zone3Page = targetPage;
+        mediaDeckVisible = (targetPage == 2);
+        int w = zone3Container != null ? zone3Container.getWidth() : dp(280);
+        if (w <= 0) w = dp(280);
+        float startX = (slideDir < 0) ? (w * 0.25f) : (-w * 0.25f);
+
+        if (webApp != null) webApp.setVisibility(targetPage == 0 ? View.VISIBLE : View.GONE);
+        if (tiktokPage != null) {
+            if (targetPage == 1) {
+                if (!tiktokLoaded && webTikTok != null) {
+                    tiktokLoaded = true;
+                    webTikTok.loadUrl("https://www.tiktok.com/foryou");
+                }
+                tiktokPage.setVisibility(View.VISIBLE);
+                tiktokPage.setTranslationX(startX);
+                tiktokPage.setAlpha(0f);
+                tiktokPage.animate().translationX(0f).alpha(1f).setDuration(180).start();
+                applyTikTokAspectRatio(zone3Container.getWidth(), zone3Container.getHeight());
+            } else {
+                tiktokPage.setVisibility(View.GONE);
+            }
+        }
+        if (mediaDeckView != null) {
+            if (targetPage == 2) {
+                mediaDeckView.setVisibility(View.VISIBLE);
+                mediaDeckView.setTranslationX(startX);
+                mediaDeckView.setAlpha(0f);
+                mediaDeckView.animate().translationX(0f).alpha(1f).setDuration(180).start();
+            } else {
+                mediaDeckView.setVisibility(View.GONE);
+            }
+        }
+        updateStripIndicators();
     }
 
     private LinearLayout buildMediaDeckPanel() {
@@ -1050,14 +1374,6 @@ public class MainActivity extends Activity {
         actRow.addView(lockBtn);
         panel.addView(actRow);
 
-        // Subtle Swipe Hint
-        TextView hint = new TextView(this);
-        hint.setText("◂ Lướt sang trái hoặc bấm Web để quay lại YouTube");
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-        hint.setTextColor(Color.parseColor("#64748B"));
-        hint.setGravity(Gravity.CENTER);
-        panel.addView(hint);
-
         return panel;
     }
 
@@ -1082,28 +1398,7 @@ public class MainActivity extends Activity {
     }
 
     private void showMediaDeck(boolean show) {
-        if (mediaDeckView == null || mediaDeckVisible == show) return;
-        mediaDeckVisible = show;
-        int w = zone3Container.getWidth();
-        if (w <= 0) w = dp(280);
-        if (show) {
-            mediaDeckView.setVisibility(View.VISIBLE);
-            mediaDeckView.setTranslationX(-w * 0.35f);
-            mediaDeckView.setAlpha(0f);
-            mediaDeckView.animate().translationX(0f).alpha(1f).setDuration(190).start();
-            if (mediaTabBtn != null) mediaTabBtn.setText("Web");
-        } else {
-            mediaDeckView.animate().translationX(-w * 0.35f).alpha(0f).setDuration(170).withEndAction(new Runnable() {
-                @Override public void run() {
-                    if (!mediaDeckVisible) {
-                        mediaDeckView.setVisibility(View.GONE);
-                        mediaDeckView.setTranslationX(0f);
-                        mediaDeckView.setAlpha(1f);
-                    }
-                }
-            }).start();
-            if (mediaTabBtn != null) mediaTabBtn.setText("♪");
-        }
+        switchZone3Page(show ? 2 : 0, show ? -1 : 1);
     }
 
     private void updateMediaDeckUi(boolean active, boolean playing, String app, String title, String artist) {
@@ -1151,21 +1446,394 @@ public class MainActivity extends Activity {
     }
 
     private void openStockCamera() {
-        try {
-            Intent intent = new Intent(Intent.ACTION_MAIN);
-            intent.setComponent(new ComponentName("com.sec.android.app.camera", "com.sec.android.app.camera.Camera"));
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(intent);
-        } catch (Exception e) {
-            try {
-                Intent fallback = new Intent("android.media.action.STILL_IMAGE_CAMERA");
-                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(fallback);
-            } catch (Exception ignored) {}
+        openEmbeddedCamera();
+    }
+
+    private void ensureCameraThread() {
+        if (cameraThread == null) {
+            cameraThread = new HandlerThread("PcHubCamera");
+            cameraThread.start();
+            cameraHandler = new Handler(cameraThread.getLooper());
         }
     }
 
-    // Horizontal swipe detector for Zone 3: Swipe right -> Media & Camera Deck, Swipe left -> WebView!
+    @SuppressWarnings("deprecation")
+    private FrameLayout buildEmbeddedCameraPane() {
+        ensureCameraThread();
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setBackgroundColor(Color.BLACK);
+        wrap.setClickable(true);
+
+        cameraTexture = new TextureView(this);
+        cameraTexture.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+        cameraTexture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+                pendingSurface = surface;
+                if (cameraVisible) {
+                    postCameraOpen(surface);
+                }
+            }
+            @Override
+            public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
+                applyCameraAspectTransform(width, height, lastCamPreviewW, lastCamPreviewH, lastCamOrient);
+            }
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+                pendingSurface = null;
+                releaseActiveCameraSync();
+                return true;
+            }
+            @Override public void onSurfaceTextureUpdated(SurfaceTexture surface) {}
+        });
+        wrap.addView(cameraTexture);
+
+        // Top floating status pill inside Zone 3 Camera
+        cameraStatusTxt = new TextView(this);
+        cameraStatusTxt.setText("● CAM TRƯỚC • TRONG Ô 3");
+        cameraStatusTxt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        cameraStatusTxt.setTypeface(null, Typeface.BOLD);
+        cameraStatusTxt.setTextColor(Color.parseColor("#A7F3D0"));
+        cameraStatusTxt.setPadding(dp(8), dp(3), dp(8), dp(3));
+        GradientDrawable stBg = new GradientDrawable();
+        stBg.setColor(Color.parseColor("#AA040612"));
+        stBg.setCornerRadius(dp(99));
+        stBg.setStroke(dp(1), Color.parseColor("#34D399"));
+        cameraStatusTxt.setBackground(stBg);
+        FrameLayout.LayoutParams stLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        stLp.gravity = Gravity.TOP | Gravity.START;
+        stLp.setMargins(dp(8), dp(8), 0, 0);
+        wrap.addView(cameraStatusTxt, stLp);
+
+        // Bottom floating controls bar inside Zone 3 Camera
+        LinearLayout ctrl = new LinearLayout(this);
+        ctrl.setOrientation(LinearLayout.HORIZONTAL);
+        ctrl.setGravity(Gravity.CENTER);
+        ctrl.setBackgroundColor(Color.parseColor("#BB040612"));
+        ctrl.setPadding(dp(8), dp(6), dp(8), dp(6));
+
+        cameraSwitchBtn = makeDeckActionBtn("🔄 Đổi Cam", Color.parseColor("#141B3A"), Color.parseColor("#38BDF8"), Color.parseColor("#BAE6FD"), 11f);
+        cameraSwitchBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { switchEmbeddedCamera(); }
+        });
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        swLp.setMargins(0, 0, dp(6), 0);
+        cameraSwitchBtn.setLayoutParams(swLp);
+        ctrl.addView(cameraSwitchBtn);
+
+        Button snapBtn = makeDeckActionBtn("📸 Chụp", Color.parseColor("#0D2B26"), Color.parseColor("#34D399"), Color.WHITE, 11.5f);
+        snapBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { captureEmbeddedPhoto(); }
+        });
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        shLp.setMargins(0, 0, dp(6), 0);
+        snapBtn.setLayoutParams(shLp);
+        ctrl.addView(snapBtn);
+
+        Button closeBtn = makeDeckActionBtn("✕ Đóng", Color.parseColor("#2B111C"), Color.parseColor("#FB7185"), Color.parseColor("#FECDD3"), 11f);
+        closeBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeEmbeddedCamera(); }
+        });
+        closeBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(34), 0.9f));
+        ctrl.addView(closeBtn);
+
+        FrameLayout.LayoutParams cLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        cLp.gravity = Gravity.BOTTOM;
+        wrap.addView(ctrl, cLp);
+
+        return wrap;
+    }
+
+    @SuppressWarnings("deprecation")
+    private int findCameraId(int desiredFacing) {
+        int count = Camera.getNumberOfCameras();
+        int fallback = -1;
+        Camera.CameraInfo info = new Camera.CameraInfo();
+        for (int i = 0; i < count; i++) {
+            Camera.getCameraInfo(i, info);
+            if (fallback < 0) fallback = i;
+            if (info.facing == desiredFacing) return i;
+        }
+        return fallback;
+    }
+
+    private void openEmbeddedCamera() {
+        if (cameraPane == null) return;
+        ensureCameraThread();
+        boolean wasVisible = cameraVisible;
+        cameraVisible = true;
+        cameraPane.setVisibility(View.VISIBLE);
+        cameraPane.bringToFront();
+        SurfaceTexture st = cameraTexture.isAvailable() ? cameraTexture.getSurfaceTexture() : pendingSurface;
+        if (st != null && (!wasVisible || activeCamera == null)) {
+            postCameraOpen(st);
+        }
+    }
+
+    private void closeEmbeddedCamera() {
+        if (!cameraVisible && activeCamera == null) {
+            if (cameraPane != null) cameraPane.setVisibility(View.GONE);
+            return;
+        }
+        cameraVisible = false;
+        ensureCameraThread();
+        cameraHandler.removeCallbacksAndMessages(null);
+        // Detach & release camera cleanly on background thread BEFORE setting TextureView GONE!
+        cameraHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                releaseActiveCameraSync();
+                uiHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!cameraVisible && cameraPane != null) {
+                            cameraPane.setVisibility(View.GONE);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    private void switchEmbeddedCamera() {
+        if (!cameraVisible) return;
+        currentCameraFacing = (currentCameraFacing == Camera.CameraInfo.CAMERA_FACING_FRONT)
+            ? Camera.CameraInfo.CAMERA_FACING_BACK
+            : Camera.CameraInfo.CAMERA_FACING_FRONT;
+        SurfaceTexture st = cameraTexture.isAvailable() ? cameraTexture.getSurfaceTexture() : pendingSurface;
+        if (st != null) {
+            postCameraOpen(st);
+        }
+    }
+
+    private void postCameraOpen(final SurfaceTexture surface) {
+        ensureCameraThread();
+        cameraHandler.removeCallbacksAndMessages(null);
+        cameraHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                startCameraOnSurfaceSync(surface);
+            }
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    private void startCameraOnSurfaceSync(SurfaceTexture surface) {
+        synchronized (cameraLock) {
+            releaseActiveCameraSync();
+            if (!cameraVisible || surface == null) return;
+
+            int camId = findCameraId(currentCameraFacing);
+            if (camId < 0) {
+                uiHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (cameraStatusTxt != null) cameraStatusTxt.setText("⚠ Không tìm thấy Camera");
+                    }
+                });
+                return;
+            }
+            try {
+                Camera cam = Camera.open(camId);
+                if (!cameraVisible) {
+                    try { cam.release(); } catch (Exception ignored) {}
+                    return;
+                }
+                Camera.CameraInfo info = new Camera.CameraInfo();
+                Camera.getCameraInfo(camId, info);
+                int rotation = getWindowManager().getDefaultDisplay().getRotation();
+                int degrees = 0;
+                switch (rotation) {
+                    case Surface.ROTATION_0: degrees = 0; break;
+                    case Surface.ROTATION_90: degrees = 90; break;
+                    case Surface.ROTATION_180: degrees = 180; break;
+                    case Surface.ROTATION_270: degrees = 270; break;
+                }
+                int displayOrient;
+                if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) {
+                    displayOrient = (info.orientation + degrees) % 360;
+                    displayOrient = (360 - displayOrient) % 360;
+                } else {
+                    displayOrient = (info.orientation - degrees + 360) % 360;
+                }
+                cam.setDisplayOrientation(displayOrient);
+
+                Camera.Parameters params = cam.getParameters();
+                // Pick crisp, low-RAM preview size (~640x480) to keep SM-G5700 3GB RAM rock-solid!
+                List<Camera.Size> sizes = params.getSupportedPreviewSizes();
+                if (sizes != null && !sizes.isEmpty()) {
+                    Camera.Size best = sizes.get(0);
+                    int bestDiff = Integer.MAX_VALUE;
+                    for (Camera.Size sz : sizes) {
+                        int diff = Math.abs(sz.width - 640) + Math.abs(sz.height - 480);
+                        if (diff < bestDiff) {
+                            bestDiff = diff;
+                            best = sz;
+                        }
+                    }
+                    params.setPreviewSize(best.width, best.height);
+                }
+                // Pick lightweight JPEG picture size (~1280x960) to prevent 13MP OOM crashes!
+                List<Camera.Size> picSizes = params.getSupportedPictureSizes();
+                if (picSizes != null && !picSizes.isEmpty()) {
+                    Camera.Size bestPic = picSizes.get(0);
+                    int bestDiff = Integer.MAX_VALUE;
+                    for (Camera.Size sz : picSizes) {
+                        int diff = Math.abs(sz.width - 1280) + Math.abs(sz.height - 960);
+                        if (diff < bestDiff) {
+                            bestDiff = diff;
+                            bestPic = sz;
+                        }
+                    }
+                    params.setPictureSize(bestPic.width, bestPic.height);
+                }
+                List<String> focusModes = params.getSupportedFocusModes();
+                if (focusModes != null && focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE)) {
+                    params.setFocusMode(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE);
+                }
+                try { cam.setParameters(params); } catch (Exception ignored) {}
+                cam.setPreviewTexture(surface);
+                cam.startPreview();
+                activeCamera = cam;
+                takingPicture = false;
+
+                Camera.Size actualPreview = cam.getParameters().getPreviewSize();
+                final int pw = actualPreview != null ? actualPreview.width : 640;
+                final int ph = actualPreview != null ? actualPreview.height : 480;
+                final int orient = displayOrient;
+                lastCamPreviewW = pw;
+                lastCamPreviewH = ph;
+                lastCamOrient = orient;
+
+                final String lbl = (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT)
+                    ? "● CAM TRƯỚC • ĐÚNG TỈ LỆ"
+                    : "● CAM SAU • ĐÚNG TỈ LỆ";
+                uiHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (cameraTexture != null) {
+                            applyCameraAspectTransform(cameraTexture.getWidth(), cameraTexture.getHeight(), pw, ph, orient);
+                        }
+                        if (cameraStatusTxt != null) cameraStatusTxt.setText(lbl);
+                    }
+                });
+            } catch (Exception e) {
+                releaseActiveCameraSync();
+                final String err = "⚠ Lỗi mở Camera: " + e.getMessage();
+                uiHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (cameraStatusTxt != null) cameraStatusTxt.setText(err);
+                    }
+                });
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void captureEmbeddedPhoto() {
+        if (!cameraVisible || takingPicture) return;
+        ensureCameraThread();
+        takingPicture = true;
+        if (cameraStatusTxt != null) cameraStatusTxt.setText("📸 Đang chụp...");
+        cameraHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                synchronized (cameraLock) {
+                    if (activeCamera == null || !cameraVisible) {
+                        takingPicture = false;
+                        return;
+                    }
+                    final Camera capturedCam = activeCamera;
+                    try {
+                        capturedCam.takePicture(null, null, new Camera.PictureCallback() {
+                            @Override
+                            public void onPictureTaken(final byte[] data, Camera camera) {
+                                new Thread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        String savedMsg = "⚠ Lỗi lưu ảnh";
+                                        try {
+                                            File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), "PCHub");
+                                            if (!dir.exists()) dir.mkdirs();
+                                            String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                                            File out = new File(dir, "pchub_" + ts + ".jpg");
+                                            FileOutputStream fos = new FileOutputStream(out);
+                                            fos.write(data);
+                                            fos.close();
+                                            savedMsg = "✓ Đã lưu: DCIM/PCHub/" + out.getName();
+                                        } catch (Exception ignored) {}
+                                        final String msg = savedMsg;
+                                        uiHandler.post(new Runnable() {
+                                            @Override public void run() {
+                                                if (cameraStatusTxt != null && cameraVisible) cameraStatusTxt.setText(msg);
+                                            }
+                                        });
+                                    }
+                                }).start();
+
+                                // Safely resume preview ONLY if the exact same camera is still open & visible!
+                                cameraHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        synchronized (cameraLock) {
+                                            if (cameraVisible && activeCamera == capturedCam) {
+                                                try { activeCamera.startPreview(); } catch (Exception ignored) {}
+                                            }
+                                            takingPicture = false;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    } catch (Exception e) {
+                        takingPicture = false;
+                    }
+                }
+            }
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    private void releaseActiveCameraSync() {
+        synchronized (cameraLock) {
+            if (activeCamera != null) {
+                try { activeCamera.setPreviewCallback(null); } catch (Exception ignored) {}
+                try { activeCamera.stopPreview(); } catch (Exception ignored) {}
+                try { activeCamera.setPreviewTexture(null); } catch (Exception ignored) {}
+                try { activeCamera.release(); } catch (Exception ignored) {}
+                activeCamera = null;
+            }
+            takingPicture = false;
+        }
+    }
+
+    // Keeps TextureView Camera preview in 100% true undistorted proportion (center-crop, zero stretching!)
+    private void applyCameraAspectTransform(int viewW, int viewH, int previewW, int previewH, int displayOrient) {
+        if (cameraTexture == null || viewW <= 0 || viewH <= 0 || previewW <= 0 || previewH <= 0) return;
+        boolean swapped = (displayOrient == 90 || displayOrient == 270);
+        float bufW = swapped ? previewH : previewW;
+        float bufH = swapped ? previewW : previewH;
+        float viewRatio = (float) viewW / (float) viewH;
+        float bufRatio = bufW / bufH;
+
+        float scaleX = 1.0f;
+        float scaleY = 1.0f;
+        if (bufRatio > viewRatio) {
+            scaleX = bufRatio / viewRatio;
+        } else {
+            scaleY = viewRatio / bufRatio;
+        }
+        Matrix m = new Matrix();
+        m.setScale(scaleX, scaleY, viewW * 0.5f, viewH * 0.5f);
+        cameraTexture.setTransform(m);
+    }
+
+    // Horizontal swipe detector for Zone 3: Swipe Left / Right smoothly cycles Web <-> TikTok 9:16 <-> Media & Cam!
     private class SwipeableZone3Layout extends FrameLayout {
         private float downX = 0f;
         private float downY = 0f;
@@ -1177,6 +1845,7 @@ public class MainActivity extends Activity {
 
         @Override
         public boolean onInterceptTouchEvent(MotionEvent ev) {
+            if (cameraVisible) return super.onInterceptTouchEvent(ev);
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     downX = ev.getX();
@@ -1187,16 +1856,16 @@ public class MainActivity extends Activity {
                     if (!handledSwipe) {
                         float dx = ev.getX() - downX;
                         float dy = ev.getY() - downY;
-                        if (Math.abs(dx) > Math.abs(dy) * 1.75f) {
-                            if (!mediaDeckVisible && dx > dp(65) && (webApp == null || webApp.getScrollX() == 0)) {
-                                handledSwipe = true;
-                                showMediaDeck(true);
-                                return true;
-                            } else if (mediaDeckVisible && dx < -dp(55)) {
-                                handledSwipe = true;
-                                showMediaDeck(false);
-                                return true;
+                        if (Math.abs(dx) > Math.abs(dy) * 1.8f && Math.abs(dx) > dp(62)) {
+                            handledSwipe = true;
+                            if (dx < 0) {
+                                // Swipe Left -> Next task (0: Web -> 1: TikTok 9:16 -> 2: Media -> 0)
+                                switchZone3Page((zone3Page + 1) % 3, -1);
+                            } else {
+                                // Swipe Right -> Prev task (0: Web -> 2: Media -> 1: TikTok 9:16 -> 0)
+                                switchZone3Page((zone3Page + 2) % 3, 1);
                             }
+                            return true;
                         }
                     }
                     break;
@@ -1209,6 +1878,7 @@ public class MainActivity extends Activity {
         if (standbyOverlay == null) return;
         WindowManager.LayoutParams lp = getWindow().getAttributes();
         if (dim) {
+            closeEmbeddedCamera();
             standbyOverlay.setVisibility(View.VISIBLE);
             lp.screenBrightness = 0.01f;
         } else {
@@ -1406,9 +2076,18 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        releaseActiveCameraSync();
+        super.onPause();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
+        if (cameraVisible && cameraTexture != null && cameraTexture.isAvailable()) {
+            postCameraOpen(cameraTexture.getSurfaceTexture());
+        }
     }
 
     @Override
@@ -1432,7 +2111,11 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         // Keep Back locked inside Zone 3 — never accidentally exit PC Hub!
-        if (customVideoView != null && customVideoCallback != null) {
+        if (cameraVisible) {
+            closeEmbeddedCamera();
+        } else if (mediaDeckVisible) {
+            showMediaDeck(false);
+        } else if (customVideoView != null && customVideoCallback != null) {
             customVideoCallback.onCustomViewHidden();
         } else if (webApp != null && webApp.canGoBack()) {
             webApp.goBack();
@@ -1442,6 +2125,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         kvmRunning = false;
+        releaseActiveCameraSync();
+        if (cameraThread != null) {
+            try { cameraThread.quitSafely(); } catch (Exception ignored) {}
+            cameraThread = null;
+            cameraHandler = null;
+        }
         uiHandler.removeCallbacks(hubRetryRunnable);
         uiHandler.removeCallbacks(hideImeRunnable);
         if (clipMgr != null && clipListener != null) {

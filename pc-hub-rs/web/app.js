@@ -188,13 +188,12 @@
       }
     }
 
-    // Topbar EVKey VI/EN Display-Only Pill (strictly "VI" or "EN" per user request!)
-    if (m.ime) {
-      var pillIme = el("imePill");
-      var isVi = (m.ime.mode || "VI") === "VI";
-      pillIme.classList.toggle("is-vi", isVi);
-      pillIme.classList.toggle("is-en", !isVi);
-      pillIme.textContent = isVi ? "VI" : "EN";
+    // Topbar TikTok Split-Screen Toggle Pill (opens native TikTok right inside Zone 3!)
+    var ttPill = el("tiktokPill");
+    if (ttPill && m.phone) {
+      var ttOn = !!m.phone.split_tiktok;
+      ttPill.classList.toggle("active", ttOn);
+      ttPill.textContent = ttOn ? "TikTok ●" : "TikTok";
     }
 
     // Phone status & voltage pill
@@ -297,12 +296,21 @@
     }
   }
 
-  // ===== TOPBAR EVKEY DISPLAY-ONLY RESYNC =====
-  el("imePill").addEventListener("click", function () {
-    apiFetch("/api/ime/sync", { method: "POST" }).then(function (res) {
-      showToast("Đã đồng bộ nhãn hiển thị: " + (res.mode || ""));
+  // ===== TOPBAR TIKTOK IN-ZONE-3 SPLIT TOGGLE =====
+  var ttBtn = el("tiktokPill");
+  if (ttBtn) {
+    ttBtn.addEventListener("click", function () {
+      ttBtn.disabled = true;
+      apiFetch("/api/phone/tiktok_split", { method: "POST" }).then(function (res) {
+        ttBtn.disabled = false;
+        ttBtn.classList.toggle("active", !!(res && res.active));
+        ttBtn.textContent = (res && res.active) ? "TikTok ●" : "TikTok";
+        if (res && res.message) showToast(res.message);
+      }).catch(function () {
+        ttBtn.disabled = false;
+      });
     });
-  });
+  }
 
   // ===== AUDIO SLIDER & OUTPUT SWITCHER =====
   function paintRange(input, pct, c1, c2) {
@@ -688,7 +696,6 @@
   // Settings Modal
   function loadConfig() {
     fetch("/api/config").then(function (r) { return r.json(); }).then(function (cfg) {
-      el("cfgImeHotkey").value = cfg.ime_hotkey || "ctrl+shift";
       if (el("cfgKvmEnabled")) el("cfgKvmEnabled").checked = cfg.kvm_enabled !== false;
       if (el("cfgKvmEdgeSlide")) el("cfgKvmEdgeSlide").checked = cfg.kvm_edge_slide === true;
       if (el("cfgKvmToggleKey")) el("cfgKvmToggleKey").value = cfg.kvm_toggle_key || "F9";
@@ -700,7 +707,6 @@
   el("settingsForm").addEventListener("submit", function (e) {
     e.preventDefault();
     var payload = {
-      ime_hotkey: el("cfgImeHotkey").value,
       kvm_enabled: el("cfgKvmEnabled") ? el("cfgKvmEnabled").checked : true,
       kvm_edge_slide: el("cfgKvmEdgeSlide") ? el("cfgKvmEdgeSlide").checked : false,
       kvm_toggle_key: el("cfgKvmToggleKey") ? el("cfgKvmToggleKey").value : "F9",

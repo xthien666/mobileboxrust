@@ -19,7 +19,7 @@
       </div>
       <div class="top-right">
         <span class="pill pill-kvm hidden" id="kvmPill" title="Bấm F9 để bật/tắt điều khiển điện thoại (Esc để thoát nhanh về PC)">F9</span>
-        <button class="pill pill-ime is-vi" id="imePill" title="Ngôn ngữ EVKey hiện tại (VI / EN)">VI</button>
+        <button class="pill pill-tiktok" id="tiktokPill" title="Mở / Đóng app TikTok vừa khít Ô 3">TikTok</button>
         <span class="pill pill-phone hidden" id="phonePill">--V</span>
         <button class="icon-btn" id="btnFullscreen" title="Toàn màn hình" aria-label="Toàn màn hình">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
@@ -230,13 +230,6 @@
         <button class="icon-btn" id="btnCloseSettings" aria-label="Đóng">✕</button>
       </div>
       <form id="settingsForm" class="settings-form">
-        <label>
-          <span>Phím tắt EVKey để tự động nhận diện VI / EN</span>
-          <select id="cfgImeHotkey">
-            <option value="ctrl+shift">Ctrl + Shift (Mặc định EVKey)</option>
-            <option value="alt+z">Alt + Z</option>
-          </select>
-        </label>
         <label>
           <span>Mã PIN bảo vệ điều khiển qua Wi-Fi LAN (tùy chọn)</span>
           <input type="password" id="cfgPin" placeholder="Để trống nếu không đặt hoặc giữ nguyên">

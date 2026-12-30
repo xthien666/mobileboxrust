@@ -20,7 +20,6 @@ use axum::{Json, Router};
 use chrono::{Datelike, Local};
 use futures_core::Stream;
 use gpu::{GpuInfo, GpuMonitor};
-use ime_hook::ImeState;
 use phone::{PhoneBridge, PhonePower, PhoneTelemetryReport};
 use sensors::{ExtraSensors, MediaNowPlaying};
 use serde::{Deserialize, Serialize};
@@ -38,7 +37,6 @@ const APP_JS: &str = include_str!("../web/app.js");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct HubConfig {
-    ime_hotkey: String,
     lan_pin: String,
     #[serde(default = "default_true")]
     kvm_enabled: bool,
@@ -61,7 +59,6 @@ fn default_kvm_key() -> String {
 impl Default for HubConfig {
     fn default() -> Self {
         Self {
-            ime_hotkey: "ctrl+shift".to_string(),
             lan_pin: String::new(),
             kvm_enabled: true,
             kvm_edge_slide: false,
@@ -104,7 +101,6 @@ struct MetricsSnapshot {
     gpu: GpuInfo,
     net: NetInfo,
     audio: AudioState,
-    ime: ImeState,
     phone: PhonePower,
     kvm: kvm_bridge::KvmStatus,
     media: MediaNowPlaying,
@@ -304,14 +300,23 @@ async fn route_audio_switch(
     Ok(Json(res))
 }
 
-// ===== EVKEY DISPLAY-ONLY RESYNC =====
-async fn route_ime_sync() -> Json<serde_json::Value> {
-    let is_vi = ime_hook::flip_display_only();
-    Json(serde_json::json!({
-        "ok": true,
-        "mode": if is_vi { "VI" } else { "EN" },
-        "hotkey": ime_hook::get_hotkey_str()
-    }))
+// ===== TIKTOK SPLIT-SCREEN TOGGLE IN ZONE 3 =====
+async fn route_phone_tiktok_split(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<AppState>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_pin(addr, &headers, &st.config)?;
+    let phone = st.phone.clone();
+    let (ok, active, message) =
+        tokio::task::spawn_blocking(move || phone.toggle_tiktok_split())
+            .await
+            .unwrap_or((false, false, "Lỗi gọi ADB.".into()));
+    Ok(Json(serde_json::json!({
+        "ok": ok,
+        "active": active,
+        "message": message
+    })))
 }
 
 // ===== PC QUICK MEDIA / LOCK / SCREENSHOT =====
@@ -596,7 +601,6 @@ async fn route_phone_scrcpy(
 // ===== CONFIG ROUTES =====
 #[derive(Deserialize)]
 struct ConfigUpdateReq {
-    ime_hotkey: Option<String>,
     lan_pin: Option<String>,
     kvm_enabled: Option<bool>,
     kvm_edge_slide: Option<bool>,
@@ -607,7 +611,6 @@ struct ConfigUpdateReq {
 async fn route_config_get(State(st): State<AppState>) -> Json<serde_json::Value> {
     let cfg = st.config.lock().map(|c| c.clone()).unwrap_or_default();
     Json(serde_json::json!({
-        "ime_hotkey": cfg.ime_hotkey,
         "has_pin": !cfg.lan_pin.is_empty(),
         "kvm_enabled": cfg.kvm_enabled,
         "kvm_edge_slide": cfg.kvm_edge_slide,
@@ -625,12 +628,6 @@ async fn route_config_post(
     verify_pin(addr, &headers, &st.config)?;
     let cfg_path = st.data_dir.join("config.json");
     if let Ok(mut cfg) = st.config.lock() {
-        if let Some(hk) = body.ime_hotkey {
-            if hk == "ctrl+shift" || hk == "alt+z" {
-                cfg.ime_hotkey = hk.clone();
-                ime_hook::set_hotkey(&hk);
-            }
-        }
         if let Some(pin) = body.lan_pin {
             cfg.lan_pin = pin.trim().to_string();
         }
@@ -672,8 +669,8 @@ async fn main() {
     let cfg_path = data_dir.join("config.json");
     let initial_cfg = load_config(&cfg_path);
 
-    // Start native Windows Low-Level Keyboard Hook (EVKey watcher + single-key KVM toggle & forwarder)
-    ime_hook::start_keyboard_hook(true, &initial_cfg.ime_hotkey, &initial_cfg.kvm_toggle_key);
+    // Start ultra-light Windows Low-Level Keyboard Hook (F9 toggle + KVM forwarder, zero EVKey UIAutomation!)
+    ime_hook::start_keyboard_hook(&initial_cfg.kvm_toggle_key);
 
     // Start native 3rd-Monitor KVM Server on TCP :8766 (single-key toggle F9, edge-slide off by default)
     kvm_bridge::start(8766, initial_cfg.kvm_enabled, initial_cfg.kvm_edge_slide);
@@ -716,8 +713,6 @@ async fn main() {
         let lan_ip = get_lan_ip();
         let mut last_tick = Instant::now();
         let mut prev_cpu_times = read_win_cpu_times();
-        let mut tick_count: u64 = 0;
-        let mut ime_proc = ime_hook::detect_ime_process();
 
         loop {
             std::thread::sleep(Duration::from_secs(2));
@@ -762,11 +757,6 @@ async fn main() {
             let aud = audio_bg.get_status();
             let ph = phone_read.get_state();
 
-            if tick_count % 5 == 0 {
-                ime_proc = ime_hook::detect_ime_process();
-            }
-            tick_count += 1;
-
             let now = Local::now();
             let weekdays = ["Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "Chủ nhật"];
             let wd = weekdays[now.weekday().num_days_from_monday() as usize].to_string();
@@ -795,17 +785,6 @@ async fn main() {
                 gpu,
                 net: NetInfo { rx_kbps, tx_kbps },
                 audio: aud,
-                ime: ImeState {
-                    mode: if ime_hook::is_vi() {
-                        "VI".to_string()
-                    } else {
-                        "EN".to_string()
-                    },
-                    hotkey: ime_hook::get_hotkey_str(),
-                    app: ime_proc.1.clone(),
-                    running: ime_proc.0,
-                    source: ime_hook::get_source(),
-                },
                 phone: ph,
                 kvm: kvm_bridge::get_status(ime_hook::get_kvm_toggle_key_str()),
                 media: media_read.lock().map(|m| m.clone()).unwrap_or_default(),
@@ -837,7 +816,7 @@ async fn main() {
         .route("/api/audio/volume", post(route_audio_vol))
         .route("/api/audio/mute", post(route_audio_mute))
         .route("/api/audio/switch", post(route_audio_switch))
-        .route("/api/ime/sync", post(route_ime_sync))
+        .route("/api/phone/tiktok_split", post(route_phone_tiktok_split))
         .route("/api/pc/action", post(route_pc_action))
         .route("/api/phone/frame", get(route_phone_frame))
         .route("/api/phone/apps", get(route_phone_apps))

@@ -29,11 +29,17 @@ Write-Host "1. Compiling resources (aapt2)..." -ForegroundColor Cyan
   --auto-add-overlay
 
 Write-Host "2. Compiling Java (javac)..." -ForegroundColor Cyan
+Remove-Item -Recurse -Force "$build\classes\*", "$build\dex\*" -ErrorAction SilentlyContinue
 & javac -source 1.8 -target 1.8 -classpath $platformJar -d "$build\classes" "$root\src\com\pchub\kiosk\MainActivity.java"
+if ($LASTEXITCODE -ne 0) { throw "javac failed with exit code $LASTEXITCODE" }
 
 Write-Host "3. Converting to DEX (d8)..." -ForegroundColor Cyan
-$classFiles = Get-ChildItem -Recurse "$build\classes" -Filter "*.class" | ForEach-Object { $_.FullName }
-& "$bt\d8.bat" --min-api 24 --lib $platformJar --output "$build\dex" $classFiles
+$classesJar = "$build\classes.jar"
+if (Test-Path $classesJar) { Remove-Item $classesJar -Force }
+& jar cf $classesJar -C "$build\classes" .
+if ($LASTEXITCODE -ne 0) { throw "jar packaging failed with exit code $LASTEXITCODE" }
+& "$bt\d8.bat" --min-api 24 --lib $platformJar --output "$build\dex" $classesJar
+if ($LASTEXITCODE -ne 0) { throw "d8 failed with exit code $LASTEXITCODE" }
 
 Write-Host "4. Packaging classes.dex into APK..." -ForegroundColor Cyan
 Add-Type -AssemblyName System.IO.Compression.FileSystem

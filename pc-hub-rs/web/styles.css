@@ -114,19 +114,19 @@ html, body {
   white-space: nowrap;
 }
 
-.pill-ime {
+.pill-tiktok {
   cursor: pointer;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.2), rgba(34, 211, 238, 0.16));
+  border-color: rgba(244, 114, 182, 0.65);
+  color: #FCE7F3;
 }
-.pill-ime.is-vi {
-  background: rgba(16, 185, 129, 0.2);
-  border-color: var(--emerald);
-  color: #A7F3D0;
-}
-.pill-ime.is-en {
-  background: rgba(250, 204, 21, 0.2);
-  border-color: var(--gold);
-  color: #FEF08A;
+.pill-tiktok:active { transform: scale(0.94); }
+.pill-tiktok.active {
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.45), rgba(34, 211, 238, 0.35));
+  border-color: #22D3EE;
+  color: #FFFFFF;
+  box-shadow: 0 0 8px rgba(244, 63, 94, 0.55);
 }
 
 .pill-kvm.on {
@@ -817,7 +817,7 @@ body.is-pane-mode .top-left, body.is-pane-mode .top-right { flex-shrink: 0; }
 body.is-pane-mode .top-right > * + * { margin-left: 4px; }
 body.is-pane-mode .clock { font-size: 13px; }
 body.is-pane-mode .pill { font-size: 9.5px; padding: 2px 6px; }
-body.is-pane-mode .pill-ime { min-width: 30px; text-align: center; }
+body.is-pane-mode .pill-tiktok { min-width: 44px; text-align: center; }
 body.is-pane-mode .cosmos-deck {
   display: grid !important;
   grid-template-columns: 0.94fr 1.06fr !important;

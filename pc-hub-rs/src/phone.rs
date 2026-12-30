@@ -23,6 +23,7 @@ pub struct PhonePower {
     pub volume: u8,
     pub muted: bool,
     pub standby: bool,
+    pub split_tiktok: bool,
     pub screen_w: u32,
     pub screen_h: u32,
     pub landscape: bool,
@@ -229,6 +230,38 @@ impl PhoneBridge {
             let _ = self.adb_run(&["-s", &serial, "reverse", "tcp:8766", "tcp:8766"]);
         } else {
             self.poll_once_force(false);
+        }
+    }
+
+    pub fn sleep_screen_for_shutdown(&self) {
+        crate::kvm_bridge::send_cmd("S 1\n".to_string());
+        let serial = self.state.lock().map(|s| s.serial.clone()).unwrap_or_default();
+        if !serial.is_empty() {
+            // Put display to deep sleep (keyevent 223) while 5VSB keeps degraded battery alive
+            let _ = self.adb_run(&["-s", &serial, "shell", "input keyevent 223"]);
+        }
+    }
+
+    /// Switches Zone 3 strictly inside PC Hub to the 9:16 TikTok page (NEVER splits or exits PC Hub!).
+    pub fn toggle_tiktok_split(&self) -> (bool, bool, String) {
+        let st = self.get_state();
+        if !st.connected {
+            return (false, false, "Điện thoại chưa kết nối USB ADB.".into());
+        }
+        let next = !st.split_tiktok;
+        if let Ok(mut s) = self.state.lock() {
+            s.split_tiktok = next;
+        }
+        if crate::kvm_bridge::is_connected() {
+            crate::kvm_bridge::send_cmd(if next { "T 1\n".to_string() } else { "T 0\n".to_string() });
+            let msg = if next {
+                "Đã mở TikTok (tỉ lệ 9:16) ngay trong Ô 3!"
+            } else {
+                "Đã quay lại trình duyệt trong Ô 3."
+            };
+            (true, next, msg.into())
+        } else {
+            (false, false, "PC Hub trên điện thoại chưa kết nối KVM.".into())
         }
     }
 
@@ -706,7 +739,6 @@ impl PhoneBridge {
                 "youtube" => Some("https://m.youtube.com"),
                 "browser" => Some("https://www.google.com"),
                 "messenger" => Some("https://www.messenger.com"),
-                "tiktok" => Some("https://www.tiktok.com"),
                 _ => None,
             };
             if let Some(zurl) = zone3_url {
@@ -796,18 +828,8 @@ impl PhoneBridge {
                 (ok, "Đã mở Thư viện ảnh trên điện thoại.".into())
             }
             "tiktok" => {
-                let ok = self.adb_run(&[
-                    "-s",
-                    &st.serial,
-                    "shell",
-                    "monkey",
-                    "-p",
-                    "com.zhiliaoapp.musically",
-                    "-c",
-                    "android.intent.category.LAUNCHER",
-                    "1",
-                ]);
-                (ok, "Đã mở TikTok trên điện thoại.".into())
+                let (ok, _active, msg) = self.toggle_tiktok_split();
+                (ok, msg)
             }
             "store" => {
                 let ok = self.adb_run(&[
