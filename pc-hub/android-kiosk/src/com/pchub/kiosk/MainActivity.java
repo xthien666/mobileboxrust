@@ -1186,52 +1186,27 @@ public class MainActivity extends Activity {
     }
 
     private void performTikTokWheelSwipe(final boolean nextVideo) {
-        if (tiktokFrame == null) return;
-        int[] loc = new int[2];
-        tiktokFrame.getLocationOnScreen(loc);
-        final float cx = loc[0] + tiktokFrame.getWidth() * 0.5f;
-        final float h = Math.max(200f, tiktokFrame.getHeight());
-        final float yStart = loc[1] + (nextVideo ? h * 0.76f : h * 0.24f);
-        final float yEnd = loc[1] + (nextVideo ? h * 0.18f : h * 0.80f);
-        final long downTime = SystemClock.uptimeMillis();
-        final int steps = 5;
-        final long stepMs = 22L;
-
-        MotionEvent evDown = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx, yStart, 0);
-        evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        splitRoot.dispatchTouchEvent(evDown);
-        evDown.recycle();
-
-        for (int i = 1; i <= steps; i++) {
-            final int idx = i;
-            uiHandler.postDelayed(new Runnable() {
-                @Override public void run() {
-                    float t = (float) idx / (float) steps;
-                    float y = yStart + (yEnd - yStart) * t;
-                    long now = SystemClock.uptimeMillis();
-                    MotionEvent mv = MotionEvent.obtain(downTime, now, MotionEvent.ACTION_MOVE, cx, y, 0);
-                    mv.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                    splitRoot.dispatchTouchEvent(mv);
-                    mv.recycle();
-                    if (idx == steps) {
-                        MotionEvent up = MotionEvent.obtain(downTime, now + 8L, MotionEvent.ACTION_UP, cx, yEnd, 0);
-                        up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                        splitRoot.dispatchTouchEvent(up);
-                        up.recycle();
-                    }
-                }
-            }, idx * stepMs);
-        }
+        if (webTikTok == null) return;
+        // TikTok Desktop Web advances EXACTLY 1 video per ArrowDown / ArrowUp (no double-skip!)
+        String key = nextVideo ? "ArrowDown" : "ArrowUp";
+        int kc = nextVideo ? 40 : 38;
+        String jsNext =
+            "(function(){"
+            + "var btn=document.querySelector('" + (nextVideo ? "button[aria-label*=\"next\" i],button[aria-label*=\"tiếp\" i],button[data-e2e=\"arrow-right\"]" : "button[aria-label*=\"prev\" i],button[aria-label*=\"trước\" i],button[data-e2e=\"arrow-left\"]") + "');"
+            + "if(btn){try{btn.click();return;}catch(_){}}"
+            + "var ev=new KeyboardEvent('keydown',{key:'" + key + "',code:'" + key + "',keyCode:" + kc + ",which:" + kc + ",bubbles:true,cancelable:true});"
+            + "document.dispatchEvent(ev);if(document.body)document.body.dispatchEvent(ev);"
+            + "})();";
+        webTikTok.evaluateJavascript(jsNext, null);
     }
 
-    private void applyCleanChromeMobileUA(WebSettings s) {
+    private static final String TIKTOK_DESKTOP_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
+
+    private void applyTikTokDesktopUA(WebSettings s) {
         try {
-            String ua = s.getUserAgentString();
-            if (ua != null) {
-                // Remove "; wv" token so Google / Facebook OAuth login NEVER rejects with 403 disallowed_useragent!
-                String clean = ua.replace("; wv)", ")").replace(" wv)", ")");
-                s.setUserAgentString(clean);
-            }
+            // Desktop Chrome UA unlocks UNLIMITED TikTok Web feed (bypasses Android Mobile Web's 2-video "Open TikTok Lite" wall!)
+            s.setUserAgentString(TIKTOK_DESKTOP_UA);
         } catch (Exception ignored) {}
     }
 
@@ -1255,7 +1230,7 @@ public class MainActivity extends Activity {
         // Enable OAuth popups (Google/Facebook/QR login) strictly inside tiktokFrame!
         s.setSupportMultipleWindows(true);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
-        applyCleanChromeMobileUA(s);
+        applyTikTokDesktopUA(s);
         // IMPORTANT: Keep default LAYER_TYPE_NONE — LAYER_TYPE_HARDWARE causes black FBO screen on Adreno 405 (Android 8.0) when switching video <-> Login DOM!
         wv.setLayerType(View.LAYER_TYPE_NONE, null);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1337,7 +1312,7 @@ public class MainActivity extends Activity {
                 ps.setLoadWithOverviewMode(true);
                 ps.setSupportMultipleWindows(false);
                 ps.setJavaScriptCanOpenWindowsAutomatically(true);
-                applyCleanChromeMobileUA(ps);
+                applyTikTokDesktopUA(ps);
                 CookieManager cm = CookieManager.getInstance();
                 cm.setAcceptCookie(true);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -1426,11 +1401,13 @@ public class MainActivity extends Activity {
     private void injectTikTokViewport(WebView targetWv) {
         if (targetWv == null) return;
         float density = Math.max(1f, getResources().getDisplayMetrics().density);
-        int wPx = tiktokFrame != null && tiktokFrame.getWidth() > 0 ? tiktokFrame.getWidth() : dp(185);
+        int wPx = tiktokFrame != null && tiktokFrame.getWidth() > 0 ? tiktokFrame.getWidth() : dp(280);
         float wDp = wPx / density;
-        float scale = Math.max(0.42f, Math.min(1.0f, wDp / 375.0f));
+        // 540px CSS viewport fits TikTok Desktop's slim icon rail + exact 9:16 vertical video + Like/Comment/Share bar with zero clipping!
+        float targetCssW = (targetWv == tiktokPopupWebView) ? 390.0f : 540.0f;
+        float scale = Math.max(0.42f, Math.min(1.0f, wDp / targetCssW));
         String scaleStr = String.format(java.util.Locale.US, "%.3f", scale);
-        String targetVp = "width=375,initial-scale=" + scaleStr + ",minimum-scale=" + scaleStr + ",maximum-scale=1.0,user-scalable=no";
+        String targetVp = "width=" + Math.round(targetCssW) + ",initial-scale=" + scaleStr + ",minimum-scale=" + scaleStr + ",maximum-scale=1.0,user-scalable=no";
         String jsOpt =
             "(function(){"
             + "var vp='" + targetVp + "';"
@@ -1444,7 +1421,7 @@ public class MainActivity extends Activity {
             + "var st=document.createElement('style');st.id='pchub-tt-lite';"
             + "st.textContent='*{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;scroll-behavior:auto!important;}"
             + "[class*=\"Marquee\"],[class*=\"marquee\"],[class*=\"MusicDisc\"],[class*=\"AudioDisc\"],[class*=\"music-disc\"]{animation:none!important;}"
-            + "a[href*=\"onelink.me\"],[class*=\"OpenApp\"],[class*=\"open-app\"],[data-e2e*=\"open-app\"]{display:none!important;}';"
+            + "a[href*=\"onelink.me\"],[class*=\"OpenApp\"],[class*=\"open-app\"],[data-e2e*=\"open-app\"],[class*=\"DivGetApp\"],[class*=\"PromotionBanner\"]{display:none!important;}';"
             + "if(document.head)document.head.appendChild(st);}"
             + "function dismissNag(){"
             + "var bodyTxt=document.body?document.body.innerText:'';"
@@ -1453,10 +1430,6 @@ public class MainActivity extends Activity {
             + "for(var i=0;i<btns.length;i++){var b=btns[i];var t=(b.innerText||b.getAttribute('aria-label')||'').trim();"
             + "if(t==='Để sau'||t==='Not now'||t==='Close'||t==='Đóng'||t==='×'||t==='✕'||(b.getAttribute('aria-label')||'').indexOf('Để sau')>=0){"
             + "try{b.click();}catch(_){}return;}}"
-            + "var dlgs=document.querySelectorAll('[role=\"dialog\"],[class*=\"Modal\"],[class*=\"modal\"],[class*=\"Popup\"],[class*=\"popup\"]');"
-            + "for(var j=0;j<dlgs.length;j++){var dt=dlgs[j].innerText||'';"
-            + "if(dt.indexOf('TikTok Lite')>=0||dt.indexOf('Mở TikTok')>=0||dt.indexOf('Dùng thử thêm')>=0){dlgs[j].style.display='none';}}"
-            + "if(document.body){document.body.style.overflow='';document.body.style.position='';}"
             + "}}"
             + "if(!window.__pchubVidGuard){window.__pchubVidGuard=true;"
             + "try{new MutationObserver(dismissNag).observe(document.documentElement,{childList:true,subtree:true});}catch(_){}"
@@ -1472,25 +1445,25 @@ public class MainActivity extends Activity {
             + "var card=v.closest('article,[data-e2e=\"recommend-list-item-container\"],div[class*=\"ItemContainer\"]')||v.parentElement;"
             + "var ct=card?(card.innerText||''):'';"
             + "if(ct.indexOf('Được tài trợ')>=0||ct.indexOf('Sponsored')>=0){"
-            + "lastAdSkip=Date.now();window.scrollBy(0,vh);"
-            + "var sc=card?card.parentElement:null;if(sc&&sc.scrollHeight>sc.clientHeight)sc.scrollTop+=vh;}}}"
-            + "},700);}}"
+            + "lastAdSkip=Date.now();"
+            + "document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',code:'ArrowDown',keyCode:40,which:40,bubbles:true}));}}}"
+            + "},800);}}"
             + "})();";
         targetWv.evaluateJavascript(jsOpt, null);
     }
 
     private void applyTikTokAspectRatio(int outerW, int outerH) {
         if (tiktokFrame == null || outerW <= 0 || outerH <= 0) return;
-        int targetW = Math.min(outerW, Math.round(outerH * 9.0f / 16.0f));
+        // Full Zone 3 container lets TikTok Desktop render slim sidebar + true 9:16 vertical player + right action column!
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) tiktokFrame.getLayoutParams();
-        if (lp.width != targetW || lp.height != outerH) {
-            lp.width = targetW;
+        if (lp.width != outerW || lp.height != outerH) {
+            lp.width = outerW;
             lp.height = outerH;
             lp.gravity = Gravity.CENTER;
             tiktokFrame.setLayoutParams(lp);
         }
         if (webTikTok != null) {
-            int scalePct = Math.max(85, Math.min(200, Math.round((targetW * 100.0f) / 375.0f)));
+            int scalePct = Math.max(80, Math.min(200, Math.round((outerW * 100.0f) / 540.0f)));
             webTikTok.setInitialScale(scalePct);
             uiHandler.postDelayed(new Runnable() {
                 @Override public void run() { injectTikTokViewport(); }
