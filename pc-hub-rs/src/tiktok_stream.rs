@@ -20,11 +20,13 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetClientRect, GetWindowTextLengthW, GetWindowTextW,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetWindowPos, ShowWindow,
-    HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNOACTIVATE,
-    WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetWindowPos,
+    ShowWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE,
+    SW_SHOWNOACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEWHEEL,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -152,6 +154,36 @@ fn find_chrome_render_child(parent: HWND) -> HWND {
     parent
 }
 
+/// Computes the exact Brave/Chrome `--app` PWA custom titlebar height to slice off (so video fills 100% black frame!).
+fn brave_titlebar_crop_px(hwnd: HWND, ch: i32) -> i32 {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        // Brave --app draws a 34dp white PWA titlebar + ~4dp top seam -> 38dp cleanly removes every white pixel
+        let crop = ((38 * dpi) / 96) as i32;
+        crop.clamp(0, (ch / 6).max(0))
+    }
+}
+
+/// Computes the exact source crop rectangle `(sx, sy, sw, sh)` inside client `(cw, ch)` with Brave titlebar removed and exact 9:16 ratio.
+fn compute_916_crop(hwnd: HWND, cw: i32, ch: i32) -> (i32, i32, i32, i32) {
+    let top_crop = brave_titlebar_crop_px(hwnd, ch);
+    let eff_h = (ch - top_crop).max(120);
+    let target_ratio = (STREAM_W as f32) / (STREAM_H as f32);
+    let src_ratio = (cw as f32) / (eff_h as f32);
+    if src_ratio > target_ratio + 0.02 {
+        let crop_w = ((eff_h as f32) * target_ratio).round() as i32;
+        let crop_w = crop_w.clamp(120, cw);
+        ((cw - crop_w) / 2, top_crop, crop_w, eff_h)
+    } else if src_ratio < target_ratio - 0.02 {
+        let crop_h = ((cw as f32) / target_ratio).round() as i32;
+        let crop_h = crop_h.clamp(180, eff_h);
+        (0, top_crop + (eff_h - crop_h) / 2, cw, crop_h)
+    } else {
+        (0, top_crop, cw, eff_h)
+    }
+}
+
 fn capture_window_jpeg_360x640(hwnd: HWND) -> Option<Vec<u8>> {
     unsafe {
         if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
@@ -206,20 +238,8 @@ fn capture_window_jpeg_360x640(hwnd: HWND) -> Option<Vec<u8>> {
                 let _ = SetStretchBltMode(dst_dc, HALFTONE);
                 let _ = SetBrushOrgEx(dst_dc, 0, 0, None);
 
-                // Compute centered 9:16 source crop so video is NEVER stretched even if window is wider!
-                let target_ratio = (STREAM_W as f32) / (STREAM_H as f32);
-                let src_ratio = (cw as f32) / (ch as f32);
-                let (sx, sy, sw, sh) = if src_ratio > target_ratio + 0.03 {
-                    let crop_w = ((ch as f32) * target_ratio).round() as i32;
-                    let crop_w = crop_w.clamp(120, cw);
-                    ((cw - crop_w) / 2, 0, crop_w, ch)
-                } else if src_ratio < target_ratio - 0.03 {
-                    let crop_h = ((cw as f32) / target_ratio).round() as i32;
-                    let crop_h = crop_h.clamp(180, ch);
-                    (0, (ch - crop_h) / 2, cw, crop_h)
-                } else {
-                    (0, 0, cw, ch)
-                };
+                // Crop out the white Brave --app titlebar AND keep exact centered 9:16 proportion!
+                let (sx, sy, sw, sh) = compute_916_crop(hwnd, cw, ch);
 
                 let _ = StretchBlt(
                     dst_dc,
@@ -297,6 +317,33 @@ impl TikTokStreamer {
         )
     }
 
+    pub fn current_pid(&self) -> u32 {
+        let mut raw = self.hwnd_raw.lock().map(|v| *v).unwrap_or(0);
+        if raw == 0 {
+            if let Some(h) = find_tiktok_hwnd() {
+                raw = h.0 as isize;
+                if let Ok(mut hr) = self.hwnd_raw.lock() {
+                    *hr = raw;
+                }
+            }
+        }
+        if raw == 0 {
+            return 0;
+        }
+        let h = HWND(raw as *mut core::ffi::c_void);
+        let mut pid = 0u32;
+        unsafe {
+            if IsWindow(h).as_bool() {
+                let _ = GetWindowThreadProcessId(h, Some(&mut pid));
+            }
+        }
+        pid
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
     pub fn get_status(&self) -> TikTokStreamStatus {
         let mut st = self.status.lock().map(|s| s.clone()).unwrap_or_default();
         st.active = self.active.load(Ordering::Relaxed);
@@ -315,8 +362,8 @@ impl TikTokStreamer {
                 let _ = Command::new(browser)
                     .args([
                         "--app=https://www.tiktok.com/foryou",
-                        "--window-size=430,770",
-                        "--window-position=1420,60",
+                        "--window-size=430,806",
+                        "--window-position=1420,40",
                         "--no-first-run",
                         "--no-default-browser-check",
                         &user_data_arg,
@@ -470,17 +517,7 @@ impl TikTokStreamer {
                     }
                     let cw = (rc.right - rc.left).max(1);
                     let ch = (rc.bottom - rc.top).max(1);
-                    let target_ratio = (STREAM_W as f32) / (STREAM_H as f32);
-                    let src_ratio = (cw as f32) / (ch as f32);
-                    let (sx, sy, sw, sh) = if src_ratio > target_ratio + 0.03 {
-                        let crop_w = ((ch as f32) * target_ratio).round() as i32;
-                        ((cw - crop_w) / 2, 0, crop_w, ch)
-                    } else if src_ratio < target_ratio - 0.03 {
-                        let crop_h = ((cw as f32) / target_ratio).round() as i32;
-                        (0, (ch - crop_h) / 2, cw, crop_h)
-                    } else {
-                        (0, 0, cw, ch)
-                    };
+                    let (sx, sy, sw, sh) = compute_916_crop(top_hwnd, cw, ch);
                     let px = sx + ((nx.unwrap_or(0.5).clamp(0.0, 1.0) * sw as f32).round() as i32);
                     let py = sy + ((ny.unwrap_or(0.5).clamp(0.0, 1.0) * sh as f32).round() as i32);
                     let lp = LPARAM(((py as isize) << 16) | ((px as isize) & 0xFFFF));

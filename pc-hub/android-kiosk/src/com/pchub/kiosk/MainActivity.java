@@ -20,7 +20,9 @@ import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.Camera;
+import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioTrack;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
@@ -73,6 +75,7 @@ import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -122,6 +125,11 @@ public class MainActivity extends Activity {
     private volatile boolean tiktokStreamRunning = false;
     private Thread tiktokStreamThread;
     private volatile HttpURLConnection activeStreamConn = null;
+    private Button tiktokAudioBtn;
+    private volatile boolean tiktokAudioOn = true;
+    private Thread tiktokAudioThread;
+    private volatile HttpURLConnection activeAudioConn = null;
+    private volatile AudioTrack activeAudioTrack = null;
     private Bitmap tiktokBufA = null;
     private Bitmap tiktokBufB = null;
     private boolean tiktokUseBufA = true;
@@ -1352,9 +1360,18 @@ public class MainActivity extends Activity {
         rail.addView(makeStreamRailBtn("♥", Color.parseColor("#F472B6"), Color.parseColor("#FBCFE8"), new View.OnClickListener() {
             @Override public void onClick(View v) { sendTikTokPcInput("like", null, null); }
         }));
-        rail.addView(makeStreamRailBtn("♪", Color.parseColor("#FDE047"), Color.parseColor("#FEF08A"), new View.OnClickListener() {
-            @Override public void onClick(View v) { sendTikTokPcInput("mute", null, null); }
-        }));
+        tiktokAudioBtn = makeStreamRailBtn("♪", Color.parseColor("#34D399"), Color.parseColor("#A7F3D0"), new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                tiktokAudioOn = !tiktokAudioOn;
+                updateTikTokAudioBtnStyle();
+                if (tiktokAudioOn && tiktokStreamRunning) {
+                    startTikTokAudioLoop();
+                } else {
+                    stopTikTokAudioLoop();
+                }
+            }
+        });
+        rail.addView(tiktokAudioBtn);
         rail.addView(makeStreamRailBtn("✕", Color.parseColor("#FB7185"), Color.parseColor("#FECDD3"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 stopTikTokPcStream(true);
@@ -1454,10 +1471,106 @@ public class MainActivity extends Activity {
         }, "PcHubTikTokStream");
         tiktokStreamThread.setDaemon(true);
         tiktokStreamThread.start();
+        if (tiktokAudioOn) {
+            startTikTokAudioLoop();
+        }
+    }
+
+    private void updateTikTokAudioBtnStyle() {
+        if (tiktokAudioBtn == null) return;
+        tiktokAudioBtn.setText(tiktokAudioOn ? "♪" : "×♪");
+        tiktokAudioBtn.setTextColor(tiktokAudioOn ? Color.parseColor("#A7F3D0") : Color.parseColor("#64748B"));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(tiktokAudioOn ? Color.parseColor("#0D2B26") : Color.parseColor("#111936"));
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(dp(1), tiktokAudioOn ? Color.parseColor("#34D399") : Color.parseColor("#475569"));
+        tiktokAudioBtn.setBackground(bg);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void startTikTokAudioLoop() {
+        stopTikTokAudioLoop();
+        if (!tiktokStreamRunning || !tiktokAudioOn) return;
+        tiktokAudioThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int minBuf = AudioTrack.getMinBufferSize(
+                    48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
+                );
+                int bufSize = Math.max(minBuf * 2, 16384);
+                byte[] pcm = new byte[4096];
+                boolean useLan = false;
+                while (tiktokStreamRunning && tiktokAudioOn && kvmRunning) {
+                    String urlStr = useLan
+                        ? "http://192.168.0.102:8765/api/tiktok/audio"
+                        : "http://127.0.0.1:8765/api/tiktok/audio";
+                    HttpURLConnection conn = null;
+                    AudioTrack track = null;
+                    try {
+                        conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                        activeAudioConn = conn;
+                        conn.setConnectTimeout(2500);
+                        conn.setReadTimeout(8000);
+                        conn.connect();
+                        InputStream is = conn.getInputStream();
+
+                        track = new AudioTrack(
+                            AudioManager.STREAM_MUSIC,
+                            48000,
+                            AudioFormat.CHANNEL_OUT_STEREO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            bufSize,
+                            AudioTrack.MODE_STREAM
+                        );
+                        activeAudioTrack = track;
+                        track.play();
+
+                        int n;
+                        while (tiktokStreamRunning && tiktokAudioOn && kvmRunning && (n = is.read(pcm)) > 0) {
+                            track.write(pcm, 0, n);
+                        }
+                    } catch (Exception ignored) {
+                        useLan = !useLan;
+                    } finally {
+                        if (track != null) {
+                            try { track.stop(); } catch (Exception ignored) {}
+                            try { track.release(); } catch (Exception ignored) {}
+                            if (activeAudioTrack == track) activeAudioTrack = null;
+                        }
+                        if (conn != null) {
+                            try { conn.disconnect(); } catch (Exception ignored) {}
+                            if (activeAudioConn == conn) activeAudioConn = null;
+                        }
+                    }
+                    if (tiktokStreamRunning && tiktokAudioOn) {
+                        try { Thread.sleep(600); } catch (InterruptedException ignored) {}
+                    }
+                }
+            }
+        }, "PcHubTikTokAudio");
+        tiktokAudioThread.setDaemon(true);
+        tiktokAudioThread.start();
+    }
+
+    private void stopTikTokAudioLoop() {
+        HttpURLConnection ac = activeAudioConn;
+        if (ac != null) {
+            try { ac.disconnect(); } catch (Exception ignored) {}
+            activeAudioConn = null;
+        }
+        AudioTrack tr = activeAudioTrack;
+        if (tr != null) {
+            try { tr.pause(); } catch (Exception ignored) {}
+            try { tr.flush(); } catch (Exception ignored) {}
+            try { tr.stop(); } catch (Exception ignored) {}
+            try { tr.release(); } catch (Exception ignored) {}
+            activeAudioTrack = null;
+        }
     }
 
     private void stopTikTokPcStream(final boolean closePcWindow) {
         tiktokStreamRunning = false;
+        stopTikTokAudioLoop();
         HttpURLConnection c = activeStreamConn;
         if (c != null) {
             try { c.disconnect(); } catch (Exception ignored) {}

@@ -7,6 +7,7 @@ mod ime_hook;
 mod kvm_bridge;
 mod phone;
 mod sensors;
+mod tiktok_audio;
 mod tiktok_stream;
 mod tray_session;
 mod win_ctrl;
@@ -24,6 +25,7 @@ use futures_core::Stream;
 use gpu::{GpuInfo, GpuMonitor};
 use phone::{PhoneBridge, PhonePower, PhoneTelemetryReport};
 use sensors::{ExtraSensors, MediaNowPlaying};
+use tiktok_audio::TikTokAudioStreamer;
 use tiktok_stream::TikTokStreamer;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -116,6 +118,7 @@ struct AppState {
     audio: AudioController,
     phone: PhoneBridge,
     tiktok: TikTokStreamer,
+    tiktok_audio: TikTokAudioStreamer,
     config: Arc<Mutex<HubConfig>>,
     data_dir: PathBuf,
     screenshots_dir: PathBuf,
@@ -423,6 +426,28 @@ fn async_stream_raw(
         out.extend_from_slice(&frame);
         Some(Ok(Bytes::from(out)))
     })
+}
+
+async fn route_tiktok_audio(State(st): State<AppState>) -> Response {
+    let (rx, guard) = st.tiktok_audio.subscribe();
+    use tokio_stream::wrappers::BroadcastStream;
+    use tokio_stream::StreamExt;
+    let stream = BroadcastStream::new(rx).filter_map(move |item| {
+        let _keep = &guard;
+        match item {
+            Ok(bytes) if !bytes.is_empty() => Some(Ok::<Bytes, Infallible>(bytes)),
+            _ => None,
+        }
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::HeaderName::from_static("x-sample-rate"), "48000".to_string()),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
 }
 
 async fn route_tiktok_mjpeg(State(st): State<AppState>) -> Response {
@@ -965,12 +990,14 @@ async fn main() {
     });
 
     let tiktok = TikTokStreamer::new(data_dir.clone());
+    let tiktok_audio = TikTokAudioStreamer::new(tiktok.clone());
 
     let state = AppState {
         metrics_rx,
         audio,
         phone,
         tiktok,
+        tiktok_audio,
         config: Arc::new(Mutex::new(initial_cfg)),
         data_dir,
         screenshots_dir,
@@ -992,6 +1019,7 @@ async fn main() {
         .route("/api/tiktok/status", get(route_tiktok_status))
         .route("/api/tiktok/input", post(route_tiktok_input))
         .route("/api/tiktok/raw", get(route_tiktok_raw))
+        .route("/api/tiktok/audio", get(route_tiktok_audio))
         .route("/api/tiktok/mjpeg", get(route_tiktok_mjpeg))
         .route("/api/pc/action", post(route_pc_action))
         .route("/api/phone/frame", get(route_phone_frame))
