@@ -374,7 +374,10 @@ async fn route_tiktok_stop(
 }
 
 async fn route_tiktok_status(State(st): State<AppState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!(st.tiktok.get_status()))
+    Json(serde_json::json!({
+        "video": st.tiktok.get_status(),
+        "audio": st.tiktok_audio.get_diag()
+    }))
 }
 
 #[derive(Deserialize)]
