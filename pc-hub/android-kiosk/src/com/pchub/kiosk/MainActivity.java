@@ -122,6 +122,8 @@ public class MainActivity extends Activity {
     private View taskRamFill;
     private TextView taskStatusLine;
     private boolean taskManagerVisible = false;
+    private TextView powerShieldBanner;
+    private long lastShieldBannerMs = 0L;
     private long lastTikTokWheelMs = 0L;
     private int lastCamPreviewW = 640;
     private int lastCamPreviewH = 480;
@@ -461,6 +463,26 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ));
         root.addView(cursorView);
+
+        // ===== 24/7 ANTI-BROWNOUT POWER SHIELD BANNER (AUTO-HIDES) =====
+        powerShieldBanner = new TextView(this);
+        powerShieldBanner.setVisibility(View.GONE);
+        powerShieldBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        powerShieldBanner.setTypeface(null, Typeface.BOLD);
+        powerShieldBanner.setTextColor(Color.parseColor("#FEF08A"));
+        powerShieldBanner.setGravity(Gravity.CENTER);
+        powerShieldBanner.setPadding(dp(12), dp(6), dp(12), dp(6));
+        GradientDrawable psBg = new GradientDrawable();
+        psBg.setColor(Color.parseColor("#EE1E1B4B"));
+        psBg.setCornerRadius(dp(10));
+        psBg.setStroke(dp(1), Color.parseColor("#F59E0B"));
+        powerShieldBanner.setBackground(psBg);
+        FrameLayout.LayoutParams psLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        psLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        psLp.setMargins(dp(12), 0, dp(12), dp(12));
+        root.addView(powerShieldBanner, psLp);
 
         // ===== STANDBY BLACK DIM OVERLAY (SYNCED WITH WINDOWS LOCK / MONITOR OFF) =====
         standbyOverlay = new FrameLayout(this);
@@ -2615,7 +2637,7 @@ public class MainActivity extends Activity {
                     try {
                         pushPhoneReportOnce();
                     } catch (Exception ignored) {}
-                    try { Thread.sleep(6000); } catch (InterruptedException ignored) {}
+                    try { Thread.sleep(4000); } catch (InterruptedException ignored) {}
                 }
             }
         }, "PcHubTelemetryPush");
@@ -2680,9 +2702,70 @@ public class MainActivity extends Activity {
             + "\"landscape\":" + land
             + "}";
 
+        // Real-time 24/7 Anti-Brownout & Thermal Protection Watchdog (prevents degraded-battery shutdown!)
+        applyBrownoutShield(voltMv, tempC, cap);
+
         if (!postJson("http://127.0.0.1:8765/api/phone/report", json)) {
             postJson("http://192.168.0.102:8765/api/phone/report", json);
         }
+    }
+
+    private void applyBrownoutShield(final int voltMv, final float tempC, final int cap) {
+        if (voltMv <= 0) return;
+        final boolean emergency = (voltMv < 3560) || (tempC >= 43.0f);
+        final boolean caution = (voltMv < 3680) || (tempC >= 40.5f) || (cap > 0 && cap <= 72);
+        if (!emergency && !caution) return;
+
+        uiHandler.post(new Runnable() {
+            @Override public void run() {
+                if (standbyOverlay != null && standbyOverlay.getVisibility() == View.VISIBLE) return;
+                int safeCap = emergency ? 38 : 72;
+                int curB = lastKnownBrightness >= 2 ? lastKnownBrightness : 100;
+                if (curB > safeCap) {
+                    lastKnownBrightness = safeCap;
+                    WindowManager.LayoutParams lp = getWindow().getAttributes();
+                    lp.screenBrightness = Math.max(0.05f, safeCap / 255.0f);
+                    getWindow().setAttributes(lp);
+                }
+                if (emergency) {
+                    closeEmbeddedCamera();
+                    closeTikTokPopup();
+                    if (tiktokLoaded && webTikTok != null) {
+                        pauseWebViewMedia(webTikTok);
+                        webTikTok.onPause();
+                        webTikTok.loadUrl("about:blank");
+                        tiktokLoaded = false;
+                        if (zone3Page == 1) switchZone3Page(0, 1);
+                    }
+                    showShieldNotice(String.format(java.util.Locale.US,
+                        "⚡ Bảo vệ chống sập nguồn (%.2fV • %.1f°C) — đã tự hạ sáng & ngắt video nặng",
+                        voltMv / 1000.0f, tempC));
+                } else {
+                    // Unload whichever hidden Zone 3 WebView isn't on screen to drop power draw!
+                    if (zone3Page != 1 && tiktokLoaded && webTikTok != null) {
+                        pauseWebViewMedia(webTikTok);
+                        webTikTok.onPause();
+                        webTikTok.loadUrl("about:blank");
+                        tiktokLoaded = false;
+                    }
+                }
+            }
+        });
+    }
+
+    private void showShieldNotice(final String msg) {
+        if (powerShieldBanner == null) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - lastShieldBannerMs < 15000L) return;
+        lastShieldBannerMs = now;
+        powerShieldBanner.setText(msg);
+        powerShieldBanner.setVisibility(View.VISIBLE);
+        powerShieldBanner.bringToFront();
+        uiHandler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (powerShieldBanner != null) powerShieldBanner.setVisibility(View.GONE);
+            }
+        }, 6000);
     }
 
     // ===== 2-WAY PHONE -> PC CLIPBOARD BRIDGE (IN-MEMORY ONLY) =====

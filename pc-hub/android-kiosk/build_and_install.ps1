@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $sdk = "$env:LOCALAPPDATA\Android\Sdk"
 $bt = "$sdk\build-tools\35.0.0"
@@ -62,5 +62,10 @@ if (-not (Test-Path $ks)) {
 & "$bt\apksigner.bat" sign --ks $ks --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android --out $finalApk $aligned
 
 Write-Host "6. Installing APK onto SM-G5700 via ADB..." -ForegroundColor Green
-& $adb install -r -g $finalApk
-Write-Host "BUILD & INSTALL COMPLETE: $finalApk" -ForegroundColor Green
+$adbList = (& $adb devices) -join "`n"
+if ($adbList -match "\sdevice(\r|\n|$)") {
+    & $adb install -r -g $finalApk
+    Write-Host "BUILD & INSTALL COMPLETE: $finalApk" -ForegroundColor Green
+} else {
+    Write-Host "BUILD COMPLETE (no ADB device connected yet — install later): $finalApk" -ForegroundColor Yellow
+}

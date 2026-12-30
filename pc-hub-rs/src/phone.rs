@@ -214,11 +214,30 @@ impl PhoneBridge {
         let rev = format!("tcp:{}", self.port);
         let _ = self.adb_run(&["-s", serial, "reverse", &rev, &rev]);
         let _ = self.adb_run(&["-s", serial, "reverse", "tcp:8766", "tcp:8766"]);
+        // 24/7 Anti-Brownout Safe Profile (no root): cap CPU spikes via low_power=1 (1.09GHz),
+        // kill animations/GPS/background bloat, keep cool ~30% brightness so degraded battery stays >3.85V on 500mA PC USB!
         let _ = self.adb_run(&[
             "-s",
             serial,
             "shell",
-            "settings put global stay_on_while_plugged_in 7; input keyevent 224; am start -n com.pchub.kiosk/.MainActivity",
+            "settings put global stay_on_while_plugged_in 7; \
+             settings put global low_power 1; \
+             settings put global low_power_sticky 1; \
+             settings put global window_animation_scale 0; \
+             settings put global transition_animation_scale 0; \
+             settings put global animator_duration_scale 0; \
+             settings put secure location_mode 0; \
+             settings put system screen_brightness_mode 0; \
+             settings put system screen_brightness 75; \
+             am kill-all; \
+             am force-stop com.tencent.mm; \
+             am force-stop com.baidu.searchbox; \
+             am force-stop com.eg.android.AlipayGphone; \
+             am force-stop com.samsung.faceservice; \
+             am force-stop com.sec.spp.push; \
+             am force-stop com.samsung.android.app.galaxyfinder; \
+             input keyevent 224; \
+             am start -n com.pchub.kiosk/.MainActivity",
         ]);
     }
 
