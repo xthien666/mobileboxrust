@@ -9,6 +9,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
@@ -58,6 +60,7 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -67,6 +70,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
@@ -108,13 +112,20 @@ public class MainActivity extends Activity {
     private boolean mediaDeckVisible = false;
     private boolean mediaIsPlaying = false;
 
-    // 3-Page Swipeable Zone 3 Deck: 0 = Web/YT, 1 = TikTok (9:16 true ratio), 2 = Media & Cam
+    // 3-Page Swipeable Zone 3 Deck: 0 = Web/YT, 1 = TikTok PC Stream (360x640 over USB), 2 = Media & Cam
     private int zone3Page = 0;
     private FrameLayout tiktokPage;
     private FrameLayout tiktokFrame;
-    private WebView webTikTok;
-    private WebView tiktokPopupWebView;
-    private boolean tiktokLoaded = false;
+    private ImageView tiktokStreamView;
+    private LinearLayout tiktokIdleOverlay;
+    private TextView tiktokStreamStatusTxt;
+    private volatile boolean tiktokStreamRunning = false;
+    private Thread tiktokStreamThread;
+    private volatile HttpURLConnection activeStreamConn = null;
+    private Bitmap tiktokBufA = null;
+    private Bitmap tiktokBufB = null;
+    private boolean tiktokUseBufA = true;
+    private long lastTapTikTokMs = 0L;
     private Button tasksTabBtn;
     private LinearLayout taskManagerPane;
     private LinearLayout taskListBox;
@@ -318,20 +329,8 @@ public class MainActivity extends Activity {
                     showTaskManager(false);
                 } else if (cameraVisible) {
                     closeEmbeddedCamera();
-                } else if (tiktokPopupWebView != null) {
-                    if (tiktokPopupWebView.canGoBack()) {
-                        tiktokPopupWebView.goBack();
-                    } else {
-                        closeTikTokPopup();
-                    }
-                } else if (zone3Page == 2) {
+                } else if (zone3Page != 0) {
                     switchZone3Page(0, 1);
-                } else if (zone3Page == 1) {
-                    if (webTikTok != null && webTikTok.canGoBack()) {
-                        webTikTok.goBack();
-                    } else {
-                        switchZone3Page(0, 1);
-                    }
                 } else if (customVideoView != null && customVideoCallback != null) {
                     customVideoCallback.onCustomViewHidden();
                 } else if (webApp.canGoBack()) {
@@ -341,10 +340,8 @@ public class MainActivity extends Activity {
         }));
         bar.addView(makeToolBtn("↻", Color.parseColor("#475569"), Color.parseColor("#E2E8F0"), new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (tiktokPopupWebView != null) {
-                    tiktokPopupWebView.reload();
-                } else if (zone3Page == 1 && webTikTok != null) {
-                    webTikTok.reload();
+                if (zone3Page == 1) {
+                    startTikTokPcStream(true);
                 } else {
                     webApp.reload();
                 }
@@ -645,8 +642,6 @@ public class MainActivity extends Activity {
                     if (url.contains("youtube.com")) {
                         injectYouTubeAdBlock(view);
                     }
-                } else if (view == webTikTok) {
-                    injectTikTokViewport();
                 }
                 applyImmersiveMode();
             }
@@ -710,11 +705,8 @@ public class MainActivity extends Activity {
         if (low.startsWith("http://") || low.startsWith("https://")) {
             return false; // Stay inside Zone 3 WebView!
         }
-        // If site tries to escape via intent://, extract safe http fallback (NEVER Play Store or TikTok hijack!)
+        // If site tries to escape via intent://, extract safe http fallback (NEVER Play Store!)
         if (low.startsWith("intent://")) {
-            if (view == webTikTok) {
-                return true; // Keep TikTok strictly inside Zone 3 9:16 player!
-            }
             int idx = url.indexOf("browser_fallback_url=");
             if (idx >= 0) {
                 String rest = url.substring(idx + "browser_fallback_url=".length());
@@ -905,13 +897,13 @@ public class MainActivity extends Activity {
                                 float y = Float.parseFloat(p[1]);
                                 int rawDelta = Integer.parseInt(p[2]);
                                 cursorView.setCursor(x, y, true);
-                                // In TikTok 9:16 feed, convert PC mouse wheel flick into a crisp vertical snap-swipe!
-                                if (zone3Page == 1 && tiktokPopupWebView == null && !cameraVisible && !taskManagerVisible
+                                // In TikTok PC Stream mode, convert PC mouse wheel flick into instant Next/Prev video!
+                                if (zone3Page == 1 && !cameraVisible && !taskManagerVisible
                                     && x >= webHub.getWidth() && rawDelta != 0) {
                                     long nowMs = SystemClock.uptimeMillis();
-                                    if (nowMs - lastTikTokWheelMs >= 360L) {
+                                    if (nowMs - lastTikTokWheelMs >= 320L) {
                                         lastTikTokWheelMs = nowMs;
-                                        performTikTokWheelSwipe(rawDelta < 0);
+                                        sendTikTokPcInput(rawDelta < 0 ? "next" : "prev", null, null);
                                     }
                                     break;
                                 }
@@ -945,12 +937,6 @@ public class MainActivity extends Activity {
                             showTaskManager(false);
                         } else if (cameraVisible) {
                             closeEmbeddedCamera();
-                        } else if (tiktokPopupWebView != null) {
-                            if (tiktokPopupWebView.canGoBack()) {
-                                tiktokPopupWebView.goBack();
-                            } else {
-                                closeTikTokPopup();
-                            }
                         } else if (zone3Page != 0) {
                             switchZone3Page(0, 1);
                         } else if (customVideoView != null && customVideoCallback != null) {
@@ -1143,10 +1129,6 @@ public class MainActivity extends Activity {
     }
 
     private WebView getActiveZone3WebView() {
-        if (zone3Page == 1) {
-            if (tiktokPopupWebView != null) return tiktokPopupWebView;
-            if (webTikTok != null) return webTikTok;
-        }
         return webApp;
     }
 
@@ -1207,175 +1189,28 @@ public class MainActivity extends Activity {
         view.evaluateJavascript(js, null);
     }
 
-    private void performTikTokWheelSwipe(final boolean nextVideo) {
-        if (webTikTok == null) return;
-        // TikTok Desktop Web advances EXACTLY 1 video per ArrowDown / ArrowUp (no double-skip!)
-        String key = nextVideo ? "ArrowDown" : "ArrowUp";
-        int kc = nextVideo ? 40 : 38;
-        String jsNext =
-            "(function(){"
-            + "var btn=document.querySelector('" + (nextVideo ? "button[aria-label*=\"next\" i],button[aria-label*=\"tiếp\" i],button[data-e2e=\"arrow-right\"]" : "button[aria-label*=\"prev\" i],button[aria-label*=\"trước\" i],button[data-e2e=\"arrow-left\"]") + "');"
-            + "if(btn){try{btn.click();return;}catch(_){}}"
-            + "var ev=new KeyboardEvent('keydown',{key:'" + key + "',code:'" + key + "',keyCode:" + kc + ",which:" + kc + ",bubbles:true,cancelable:true});"
-            + "document.dispatchEvent(ev);if(document.body)document.body.dispatchEvent(ev);"
-            + "})();";
-        webTikTok.evaluateJavascript(jsNext, null);
-    }
-
-    private static final String TIKTOK_DESKTOP_UA =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
-
-    private void applyTikTokDesktopUA(WebSettings s) {
-        try {
-            // Desktop Chrome UA unlocks UNLIMITED TikTok Web feed (bypasses Android Mobile Web's 2-video "Open TikTok Lite" wall!)
-            s.setUserAgentString(TIKTOK_DESKTOP_UA);
-        } catch (Exception ignored) {}
-    }
-
-    private void closeTikTokPopup() {
-        if (tiktokPopupWebView != null) {
-            try {
-                if (tiktokFrame != null) tiktokFrame.removeView(tiktokPopupWebView);
-                tiktokPopupWebView.loadUrl("about:blank");
-                tiktokPopupWebView.destroy();
-            } catch (Exception ignored) {}
-            tiktokPopupWebView = null;
-        }
-    }
-
-    private void configureTikTokWebView(WebView wv) {
-        configureZone3WebView(wv);
-        WebSettings s = wv.getSettings();
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        s.setSupportZoom(false);
-        s.setBuiltInZoomControls(false);
-        // Enable OAuth popups (Google/Facebook/QR login) strictly inside tiktokFrame!
-        s.setSupportMultipleWindows(true);
-        s.setJavaScriptCanOpenWindowsAutomatically(true);
-        applyTikTokDesktopUA(s);
-        // IMPORTANT: Keep default LAYER_TYPE_NONE — LAYER_TYPE_HARDWARE causes black FBO screen on Adreno 405 (Android 8.0) when switching video <-> Login DOM!
-        wv.setLayerType(View.LAYER_TYPE_NONE, null);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
-        }
-        wv.setWebViewClient(new WebViewClient() {
-            @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request != null && request.getUrl() != null) {
-                    if (isBlockedAdRequest(request.getUrl())) {
-                        return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", null, new ByteArrayInputStream(new byte[0]));
-                    }
-                }
-                return super.shouldInterceptRequest(view, request);
-            }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request.getUrl() != null) {
-                    return interceptZone3Url(view, request.getUrl().toString());
-                }
-                return false;
-            }
-
-            @SuppressWarnings("deprecation")
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                return interceptZone3Url(view, url);
-            }
-
-            @Override
-            public void onPageCommitVisible(WebView view, String url) {
-                injectTikTokViewport(view);
-            }
-
-            @Override
-            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
-                injectTikTokViewport(view);
-            }
-
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                injectTikTokViewport(view);
-                applyImmersiveMode();
-            }
-
-            @Override
-            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-                return true;
-            }
-        });
-        wv.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public android.graphics.Bitmap getDefaultVideoPoster() {
-                android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
-                bmp.eraseColor(Color.BLACK);
-                return bmp;
-            }
-
-            @Override
-            public void onPermissionRequest(final PermissionRequest request) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    request.grant(request.getResources());
-                }
-            }
-
-            @Override
-            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
-                if (tiktokFrame == null || resultMsg == null) return false;
-                closeTikTokPopup();
-                final WebView popup = new WebView(MainActivity.this);
-                popup.setBackgroundColor(Color.WHITE);
-                popup.setLayerType(View.LAYER_TYPE_NONE, null);
-                WebSettings ps = popup.getSettings();
-                ps.setJavaScriptEnabled(true);
-                ps.setDomStorageEnabled(true);
-                ps.setDatabaseEnabled(true);
-                ps.setUseWideViewPort(true);
-                ps.setLoadWithOverviewMode(true);
-                ps.setSupportMultipleWindows(false);
-                ps.setJavaScriptCanOpenWindowsAutomatically(true);
-                applyTikTokDesktopUA(ps);
-                CookieManager cm = CookieManager.getInstance();
-                cm.setAcceptCookie(true);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    cm.setAcceptThirdPartyCookies(popup, true);
-                }
-                popup.setWebViewClient(new WebViewClient() {
-                    @Override
-                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && req.getUrl() != null) {
-                            return interceptZone3Url(v, req.getUrl().toString());
-                        }
-                        return false;
-                    }
-                    @Override
-                    public void onPageFinished(WebView v, String url) {
-                        injectTikTokViewport(v);
-                        applyImmersiveMode();
-                    }
-                });
-                popup.setWebChromeClient(new WebChromeClient() {
-                    @Override
-                    public void onCloseWindow(WebView window) {
-                        closeTikTokPopup();
-                    }
-                });
-                tiktokPopupWebView = popup;
-                tiktokFrame.addView(popup, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-                ));
-                popup.requestFocus();
-                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
-                transport.setWebView(popup);
-                resultMsg.sendToTarget();
-                return true;
-            }
-
-            @Override
-            public void onCloseWindow(WebView window) {
-                closeTikTokPopup();
-            }
-        });
+    // ===== OPTION B: ULTRA-LIGHT PC -> PHONE 360x640 TIKTOK STREAM PLAYER (ZERO WEBVIEW OVERHEAD!) =====
+    private Button makeStreamRailBtn(String label, int borderColor, int textColor, View.OnClickListener click) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        b.setTextColor(textColor);
+        b.setPadding(0, 0, 0, 0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#111936"));
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(dp(1), borderColor);
+        b.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        lp.setMargins(0, dp(4), 0, dp(4));
+        b.setLayoutParams(lp);
+        b.setOnClickListener(click);
+        return b;
     }
 
     private FrameLayout buildTikTok916Page() {
@@ -1383,114 +1218,287 @@ public class MainActivity extends Activity {
         outer.setBackgroundColor(Color.parseColor("#040612"));
         outer.setClickable(true);
 
-        // True 9:16 portrait container centered inside Zone 3 (clean, no floating badge!)
-        tiktokFrame = new FrameLayout(this);
-        tiktokFrame.setBackgroundColor(Color.BLACK);
-        GradientDrawable frameBg = new GradientDrawable();
-        frameBg.setColor(Color.BLACK);
-        frameBg.setStroke(dp(1), Color.parseColor("#1E293B"));
-        tiktokFrame.setBackground(frameBg);
-        FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-        );
-        flp.gravity = Gravity.CENTER;
-        tiktokFrame.setLayoutParams(flp);
-
-        webTikTok = new WebView(this);
-        webTikTok.setBackgroundColor(Color.BLACK);
-        webTikTok.setLayoutParams(new FrameLayout.LayoutParams(
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setLayoutParams(new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ));
-        configureTikTokWebView(webTikTok);
-        tiktokFrame.addView(webTikTok);
-        outer.addView(tiktokFrame);
 
-        // Auto-size tiktokFrame to exact 9:16 ratio on layout!
-        outer.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+        // Left/Main Stage: Centered 9:16 Native ImageView (zero Chromium JS, ~300mA phone draw!)
+        tiktokFrame = new FrameLayout(this);
+        tiktokFrame.setBackgroundColor(Color.parseColor("#040612"));
+        tiktokFrame.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        tiktokStreamView = new ImageView(this);
+        tiktokStreamView.setBackgroundColor(Color.parseColor("#040612"));
+        tiktokStreamView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        tiktokStreamView.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+        tiktokStreamView.setOnTouchListener(new View.OnTouchListener() {
+            private float sx = 0f, sy = 0f;
             @Override
-            public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
-                applyTikTokAspectRatio(r - l, b - t);
+            public boolean onTouch(View v, MotionEvent ev) {
+                if (!tiktokStreamRunning) return false;
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        sx = ev.getX();
+                        sy = ev.getY();
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        float dx = ev.getX() - sx;
+                        float dy = ev.getY() - sy;
+                        if (Math.abs(dy) > dp(42) && Math.abs(dy) > Math.abs(dx) * 1.4f) {
+                            sendTikTokPcInput(dy < 0 ? "next" : "prev", null, null);
+                            return true;
+                        }
+                        if (Math.abs(dx) < dp(18) && Math.abs(dy) < dp(18)) {
+                            long now = SystemClock.uptimeMillis();
+                            if (now - lastTapTikTokMs < 300L) {
+                                lastTapTikTokMs = 0L;
+                                sendTikTokPcInput("like", null, null);
+                            } else {
+                                lastTapTikTokMs = now;
+                                // Map tap point inside FIT_CENTER 9:16 video rect to normalized 0..1
+                                float vw = Math.max(1f, v.getWidth());
+                                float vh = Math.max(1f, v.getHeight());
+                                float vidW = Math.min(vw, vh * 9.0f / 16.0f);
+                                float vidH = vidW * 16.0f / 9.0f;
+                                float left = (vw - vidW) * 0.5f;
+                                float top = (vh - vidH) * 0.5f;
+                                float nx = Math.max(0.02f, Math.min(0.98f, (ev.getX() - left) / Math.max(1f, vidW)));
+                                float ny = Math.max(0.02f, Math.min(0.98f, (ev.getY() - top) / Math.max(1f, vidH)));
+                                sendTikTokPcInput("tap", nx, ny);
+                            }
+                            return true;
+                        }
+                        break;
+                }
+                return false;
             }
         });
+        tiktokFrame.addView(tiktokStreamView);
 
+        // Clean Pre-Start / Reconnecting Overlay Card
+        tiktokIdleOverlay = new LinearLayout(this);
+        tiktokIdleOverlay.setOrientation(LinearLayout.VERTICAL);
+        tiktokIdleOverlay.setGravity(Gravity.CENTER);
+        tiktokIdleOverlay.setBackgroundColor(Color.parseColor("#EE06091A"));
+        tiktokIdleOverlay.setPadding(dp(16), dp(16), dp(16), dp(16));
+        tiktokIdleOverlay.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        TextView head = new TextView(this);
+        head.setText("✦ TIKTOK PC STREAM");
+        head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        head.setTypeface(null, Typeface.BOLD);
+        head.setTextColor(Color.parseColor("#FCE7F3"));
+        head.setGravity(Gravity.CENTER);
+        tiktokIdleOverlay.addView(head);
+
+        TextView sub = new TextView(this);
+        sub.setText("Stream 360×640 qua USB từ Brave PC\nMượt • Chặn QC • Mát máy 24/7");
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        sub.setTextColor(Color.parseColor("#94A3B8"));
+        sub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        subLp.setMargins(0, dp(6), 0, dp(12));
+        sub.setLayoutParams(subLp);
+        tiktokIdleOverlay.addView(sub);
+
+        Button startBtn = makeDeckActionBtn("▶ Mở TikTok từ PC", Color.parseColor("#3B0D2C"), Color.parseColor("#F472B6"), Color.parseColor("#FCE7F3"), 12f);
+        startBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startTikTokPcStream(true); }
+        });
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(dp(165), dp(38));
+        startBtn.setLayoutParams(sbLp);
+        tiktokIdleOverlay.addView(startBtn);
+
+        tiktokStreamStatusTxt = new TextView(this);
+        tiktokStreamStatusTxt.setText("Bấm Mở hoặc vuốt sang để tự động chạy");
+        tiktokStreamStatusTxt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.2f);
+        tiktokStreamStatusTxt.setTextColor(Color.parseColor("#7DD3FC"));
+        tiktokStreamStatusTxt.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        stLp.setMargins(0, dp(10), 0, 0);
+        tiktokStreamStatusTxt.setLayoutParams(stLp);
+        tiktokIdleOverlay.addView(tiktokStreamStatusTxt);
+
+        tiktokFrame.addView(tiktokIdleOverlay);
+        row.addView(tiktokFrame);
+
+        // Right Slim Native Control Rail (sits cleanly beside the 9:16 video, NEVER covers it!)
+        LinearLayout rail = new LinearLayout(this);
+        rail.setOrientation(LinearLayout.VERTICAL);
+        rail.setGravity(Gravity.CENTER);
+        rail.setBackgroundColor(Color.parseColor("#080D20"));
+        rail.setPadding(dp(3), dp(6), dp(3), dp(6));
+        rail.setLayoutParams(new LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        rail.addView(makeStreamRailBtn("▲", Color.parseColor("#38BDF8"), Color.parseColor("#BAE6FD"), new View.OnClickListener() {
+            @Override public void onClick(View v) { sendTikTokPcInput("prev", null, null); }
+        }));
+        rail.addView(makeStreamRailBtn("▼", Color.parseColor("#38BDF8"), Color.parseColor("#BAE6FD"), new View.OnClickListener() {
+            @Override public void onClick(View v) { sendTikTokPcInput("next", null, null); }
+        }));
+        rail.addView(makeStreamRailBtn("⏯", Color.parseColor("#C084FC"), Color.parseColor("#E9D5FF"), new View.OnClickListener() {
+            @Override public void onClick(View v) { sendTikTokPcInput("play_pause", null, null); }
+        }));
+        rail.addView(makeStreamRailBtn("♥", Color.parseColor("#F472B6"), Color.parseColor("#FBCFE8"), new View.OnClickListener() {
+            @Override public void onClick(View v) { sendTikTokPcInput("like", null, null); }
+        }));
+        rail.addView(makeStreamRailBtn("♪", Color.parseColor("#FDE047"), Color.parseColor("#FEF08A"), new View.OnClickListener() {
+            @Override public void onClick(View v) { sendTikTokPcInput("mute", null, null); }
+        }));
+        rail.addView(makeStreamRailBtn("✕", Color.parseColor("#FB7185"), Color.parseColor("#FECDD3"), new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stopTikTokPcStream(true);
+                switchZone3Page(0, 1);
+            }
+        }));
+        row.addView(rail);
+
+        outer.addView(row);
         return outer;
     }
 
-    private void injectTikTokViewport() {
-        injectTikTokViewport(webTikTok);
+    private void startTikTokPcStream(final boolean launchOnPc) {
+        if (tiktokStreamRunning) return;
+        tiktokStreamRunning = true;
+        uiHandler.post(new Runnable() {
+            @Override public void run() {
+                if (tiktokStreamStatusTxt != null) {
+                    tiktokStreamStatusTxt.setText("Đang mở cửa sổ Brave TikTok trên PC...");
+                }
+            }
+        });
+        tiktokStreamThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String startBody = launchOnPc ? "{\"launch\":true}" : "{\"launch\":false}";
+                if (!postJson("http://127.0.0.1:8765/api/tiktok/start", startBody)) {
+                    postJson("http://192.168.0.102:8765/api/tiktok/start", startBody);
+                }
+
+                byte[] frameBuf = new byte[64 * 1024];
+                boolean useLan = false;
+                while (tiktokStreamRunning && kvmRunning) {
+                    String urlStr = useLan
+                        ? "http://192.168.0.102:8765/api/tiktok/raw"
+                        : "http://127.0.0.1:8765/api/tiktok/raw";
+                    HttpURLConnection conn = null;
+                    try {
+                        conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                        activeStreamConn = conn;
+                        conn.setConnectTimeout(2500);
+                        conn.setReadTimeout(8000);
+                        conn.connect();
+                        DataInputStream dis = new DataInputStream(conn.getInputStream());
+                        while (tiktokStreamRunning && kvmRunning) {
+                            int len = dis.readInt();
+                            if (len <= 0 || len > 1024 * 1024) break;
+                            if (frameBuf.length < len) {
+                                frameBuf = new byte[Math.max(len, frameBuf.length * 2)];
+                            }
+                            dis.readFully(frameBuf, 0, len);
+
+                            BitmapFactory.Options opts = new BitmapFactory.Options();
+                            opts.inMutable = true;
+                            opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                            Bitmap targetReuse = tiktokUseBufA ? tiktokBufA : tiktokBufB;
+                            if (targetReuse != null && !targetReuse.isRecycled()) {
+                                opts.inBitmap = targetReuse;
+                            }
+                            Bitmap decoded = null;
+                            try {
+                                decoded = BitmapFactory.decodeByteArray(frameBuf, 0, len, opts);
+                            } catch (IllegalArgumentException reuseMismatch) {
+                                opts.inBitmap = null;
+                                decoded = BitmapFactory.decodeByteArray(frameBuf, 0, len, opts);
+                            }
+                            if (decoded != null) {
+                                if (tiktokUseBufA) tiktokBufA = decoded;
+                                else tiktokBufB = decoded;
+                                tiktokUseBufA = !tiktokUseBufA;
+                                final Bitmap ready = decoded;
+                                uiHandler.post(new Runnable() {
+                                    @Override public void run() {
+                                        if (tiktokStreamView != null && tiktokStreamRunning) {
+                                            tiktokStreamView.setImageBitmap(ready);
+                                            if (tiktokIdleOverlay != null && tiktokIdleOverlay.getVisibility() == View.VISIBLE) {
+                                                tiktokIdleOverlay.setVisibility(View.GONE);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        useLan = !useLan;
+                    } finally {
+                        if (conn != null) {
+                            try { conn.disconnect(); } catch (Exception ignored) {}
+                        }
+                        if (activeStreamConn == conn) activeStreamConn = null;
+                    }
+                    if (tiktokStreamRunning) {
+                        try { Thread.sleep(700); } catch (InterruptedException ignored) {}
+                    }
+                }
+            }
+        }, "PcHubTikTokStream");
+        tiktokStreamThread.setDaemon(true);
+        tiktokStreamThread.start();
     }
 
-    private void injectTikTokViewport(WebView targetWv) {
-        if (targetWv == null) return;
-        float density = Math.max(1f, getResources().getDisplayMetrics().density);
-        int wPx = tiktokFrame != null && tiktokFrame.getWidth() > 0 ? tiktokFrame.getWidth() : dp(280);
-        float wDp = wPx / density;
-        // 540px CSS viewport fits TikTok Desktop's slim icon rail + exact 9:16 vertical video + Like/Comment/Share bar with zero clipping!
-        float targetCssW = (targetWv == tiktokPopupWebView) ? 390.0f : 540.0f;
-        float scale = Math.max(0.42f, Math.min(1.0f, wDp / targetCssW));
-        String scaleStr = String.format(java.util.Locale.US, "%.3f", scale);
-        String targetVp = "width=" + Math.round(targetCssW) + ",initial-scale=" + scaleStr + ",minimum-scale=" + scaleStr + ",maximum-scale=1.0,user-scalable=no";
-        String jsOpt =
-            "(function(){"
-            + "var vp='" + targetVp + "';"
-            + "function applyVp(){var m=document.querySelector('meta[name=\"viewport\"]');"
-            + "if(!m){m=document.createElement('meta');m.name='viewport';if(document.head)document.head.appendChild(m);}"
-            + "if(m && m.content!==vp)m.content=vp;}"
-            + "applyVp();"
-            + "if(!window.__pchubVpLock){window.__pchubVpLock=true;setInterval(applyVp, 600);}"
-            + "if(location.hostname.indexOf('tiktok.com')>=0){"
-            + "if(!document.getElementById('pchub-tt-lite')){"
-            + "var st=document.createElement('style');st.id='pchub-tt-lite';"
-            + "st.textContent='*{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;scroll-behavior:auto!important;}"
-            + "[class*=\"Marquee\"],[class*=\"marquee\"],[class*=\"MusicDisc\"],[class*=\"AudioDisc\"],[class*=\"music-disc\"]{animation:none!important;}"
-            + "a[href*=\"onelink.me\"],[class*=\"OpenApp\"],[class*=\"open-app\"],[data-e2e*=\"open-app\"],[class*=\"DivGetApp\"],[class*=\"PromotionBanner\"]{display:none!important;}';"
-            + "if(document.head)document.head.appendChild(st);}"
-            + "function dismissNag(){"
-            + "var bodyTxt=document.body?document.body.innerText:'';"
-            + "if(bodyTxt.indexOf('TikTok Lite')>=0||bodyTxt.indexOf('Mở TikTok')>=0||bodyTxt.indexOf('Dùng thử thêm nhiều tính năng')>=0||bodyTxt.indexOf('Get the full app')>=0||bodyTxt.indexOf('Open TikTok')>=0){"
-            + "var btns=document.querySelectorAll('button,[role=\"button\"],div[aria-label],span[aria-label]');"
-            + "for(var i=0;i<btns.length;i++){var b=btns[i];var t=(b.innerText||b.getAttribute('aria-label')||'').trim();"
-            + "if(t==='Để sau'||t==='Not now'||t==='Close'||t==='Đóng'||t==='×'||t==='✕'||(b.getAttribute('aria-label')||'').indexOf('Để sau')>=0){"
-            + "try{b.click();}catch(_){}return;}}"
-            + "}}"
-            + "if(!window.__pchubVidGuard){window.__pchubVidGuard=true;"
-            + "try{new MutationObserver(dismissNag).observe(document.documentElement,{childList:true,subtree:true});}catch(_){}"
-            + "var lastAdSkip=0;"
-            + "setInterval(function(){"
-            + "dismissNag();"
-            + "var vh=window.innerHeight||660;var vids=document.querySelectorAll('video');"
-            + "for(var i=0;i<vids.length;i++){var v=vids[i];var rc=v.getBoundingClientRect();"
-            + "var vis=(rc.bottom>vh*0.2 && rc.top<vh*0.8);"
-            + "if(!vis && !v.paused){try{v.pause();}catch(_){}}"
-            + "if(!vis && v.preload!=='none'){v.preload='none';}"
-            + "if(vis && Date.now()-lastAdSkip>3000){"
-            + "var card=v.closest('article,[data-e2e=\"recommend-list-item-container\"],div[class*=\"ItemContainer\"]')||v.parentElement;"
-            + "var ct=card?(card.innerText||''):'';"
-            + "if(ct.indexOf('Được tài trợ')>=0||ct.indexOf('Sponsored')>=0){"
-            + "lastAdSkip=Date.now();"
-            + "document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',code:'ArrowDown',keyCode:40,which:40,bubbles:true}));}}}"
-            + "},800);}}"
-            + "})();";
-        targetWv.evaluateJavascript(jsOpt, null);
+    private void stopTikTokPcStream(final boolean closePcWindow) {
+        tiktokStreamRunning = false;
+        HttpURLConnection c = activeStreamConn;
+        if (c != null) {
+            try { c.disconnect(); } catch (Exception ignored) {}
+            activeStreamConn = null;
+        }
+        uiHandler.post(new Runnable() {
+            @Override public void run() {
+                if (closePcWindow && tiktokIdleOverlay != null) {
+                    tiktokIdleOverlay.setVisibility(View.VISIBLE);
+                    if (tiktokStreamStatusTxt != null) {
+                        tiktokStreamStatusTxt.setText("Đã tắt TikTok PC Stream (0% CPU PC)");
+                    }
+                }
+            }
+        });
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String body = closePcWindow ? "{\"close_window\":true}" : "{\"close_window\":false}";
+                if (!postJson("http://127.0.0.1:8765/api/tiktok/stop", body)) {
+                    postJson("http://192.168.0.102:8765/api/tiktok/stop", body);
+                }
+            }
+        }).start();
     }
 
-    private void applyTikTokAspectRatio(int outerW, int outerH) {
-        if (tiktokFrame == null || outerW <= 0 || outerH <= 0) return;
-        // Full Zone 3 container lets TikTok Desktop render slim sidebar + true 9:16 vertical player + right action column!
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) tiktokFrame.getLayoutParams();
-        if (lp.width != outerW || lp.height != outerH) {
-            lp.width = outerW;
-            lp.height = outerH;
-            lp.gravity = Gravity.CENTER;
-            tiktokFrame.setLayoutParams(lp);
-        }
-        if (webTikTok != null) {
-            int scalePct = Math.max(80, Math.min(200, Math.round((outerW * 100.0f) / 540.0f)));
-            webTikTok.setInitialScale(scalePct);
-            uiHandler.postDelayed(new Runnable() {
-                @Override public void run() { injectTikTokViewport(); }
-            }, 120);
-        }
+    private void sendTikTokPcInput(final String action, final Float nx, final Float ny) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                StringBuilder sb = new StringBuilder();
+                sb.append("{\"action\":").append(jsQuote(action));
+                if (nx != null && ny != null) {
+                    sb.append(",\"nx\":").append(String.format(Locale.US, "%.4f", nx));
+                    sb.append(",\"ny\":").append(String.format(Locale.US, "%.4f", ny));
+                }
+                sb.append("}");
+                String body = sb.toString();
+                if (!postJson("http://127.0.0.1:8765/api/tiktok/input", body)) {
+                    postJson("http://192.168.0.102:8765/api/tiktok/input", body);
+                }
+            }
+        }).start();
     }
 
     private void pauseWebViewMedia(WebView wv) {
@@ -1527,21 +1535,13 @@ public class MainActivity extends Activity {
         }
         if (tiktokPage != null) {
             if (targetPage == 1) {
-                if (webTikTok != null) {
-                    webTikTok.onResume();
-                    if (!tiktokLoaded) {
-                        tiktokLoaded = true;
-                        webTikTok.loadUrl("https://www.tiktok.com/foryou");
-                    }
-                }
                 tiktokPage.setVisibility(View.VISIBLE);
                 tiktokPage.setTranslationX(startX);
                 tiktokPage.setAlpha(0f);
                 tiktokPage.animate().translationX(0f).alpha(1f).setDuration(150).start();
-                applyTikTokAspectRatio(zone3Container.getWidth(), zone3Container.getHeight());
+                startTikTokPcStream(true);
             } else {
-                pauseWebViewMedia(webTikTok);
-                if (webTikTok != null) webTikTok.onPause();
+                stopTikTokPcStream(false);
                 tiktokPage.setVisibility(View.GONE);
             }
         }
@@ -1806,19 +1806,12 @@ public class MainActivity extends Activity {
         if (taskListBox == null) return;
         taskListBox.removeAllViews();
 
-        addTaskSectionHeader("TÁC VỤ TRONG Ô 3 (WEBVIEW)");
-        addTaskRow("TikTok 9:16", tiktokLoaded ? "Đang chạy ngầm • Tắt để nhẹ máy" : "Chưa mở (0 MB)", tiktokLoaded, new View.OnClickListener() {
+        addTaskSectionHeader("TÁC VỤ TRONG Ô 3");
+        addTaskRow("TikTok PC Stream", tiktokStreamRunning ? "Đang stream 360×640 từ PC • Tắt về 0%" : "Đã tắt (0% PC / 0 MB ĐT)", tiktokStreamRunning, new View.OnClickListener() {
             @Override public void onClick(View v) {
-                closeTikTokPopup();
-                if (webTikTok != null) {
-                    pauseWebViewMedia(webTikTok);
-                    webTikTok.onPause();
-                    webTikTok.loadUrl("about:blank");
-                    webTikTok.clearHistory();
-                }
-                tiktokLoaded = false;
+                stopTikTokPcStream(true);
                 if (zone3Page == 1) switchZone3Page(0, 1);
-                if (taskStatusLine != null) taskStatusLine.setText("✓ Đã tắt hẳn TikTok khỏi bộ nhớ!");
+                if (taskStatusLine != null) taskStatusLine.setText("✓ Đã tắt hẳn TikTok PC Stream (0% CPU)!");
                 refreshTaskManager();
             }
         });
@@ -1915,11 +1908,8 @@ public class MainActivity extends Activity {
     private void killAllBackgroundTasks() {
         if (taskStatusLine != null) taskStatusLine.setText("Đang dọn tất cả tác vụ ngầm...");
         // Also unload inactive Zone 3 WebView to maximize free RAM!
-        if (zone3Page != 1 && tiktokLoaded && webTikTok != null) {
-            pauseWebViewMedia(webTikTok);
-            webTikTok.onPause();
-            webTikTok.loadUrl("about:blank");
-            tiktokLoaded = false;
+        if (zone3Page != 1 && tiktokStreamRunning) {
+            stopTikTokPcStream(false);
         } else if (zone3Page != 0 && webApp != null) {
             pauseWebViewMedia(webApp);
             webApp.onPause();
@@ -2729,24 +2719,16 @@ public class MainActivity extends Activity {
                 }
                 if (emergency) {
                     closeEmbeddedCamera();
-                    closeTikTokPopup();
-                    if (tiktokLoaded && webTikTok != null) {
-                        pauseWebViewMedia(webTikTok);
-                        webTikTok.onPause();
-                        webTikTok.loadUrl("about:blank");
-                        tiktokLoaded = false;
+                    if (tiktokStreamRunning) {
+                        stopTikTokPcStream(false);
                         if (zone3Page == 1) switchZone3Page(0, 1);
                     }
                     showShieldNotice(String.format(java.util.Locale.US,
-                        "⚡ Bảo vệ chống sập nguồn (%.2fV • %.1f°C) — đã tự hạ sáng & ngắt video nặng",
+                        "⚡ Bảo vệ chống sập nguồn (%.2fV • %.1f°C) — đã tự hạ sáng & tạm ngắt stream",
                         voltMv / 1000.0f, tempC));
                 } else {
-                    // Unload whichever hidden Zone 3 WebView isn't on screen to drop power draw!
-                    if (zone3Page != 1 && tiktokLoaded && webTikTok != null) {
-                        pauseWebViewMedia(webTikTok);
-                        webTikTok.onPause();
-                        webTikTok.loadUrl("about:blank");
-                        tiktokLoaded = false;
+                    if (zone3Page != 1 && tiktokStreamRunning) {
+                        stopTikTokPcStream(false);
                     }
                 }
             }
@@ -2875,6 +2857,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        stopTikTokPcStream(false);
         releaseActiveCameraSync();
         super.onPause();
     }
@@ -2883,6 +2866,9 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
+        if (zone3Page == 1 && !cameraVisible) {
+            startTikTokPcStream(false);
+        }
         if (cameraVisible && cameraTexture != null && cameraTexture.isAvailable()) {
             postCameraOpen(cameraTexture.getSurfaceTexture());
         }
@@ -2913,12 +2899,6 @@ public class MainActivity extends Activity {
             showTaskManager(false);
         } else if (cameraVisible) {
             closeEmbeddedCamera();
-        } else if (tiktokPopupWebView != null) {
-            if (tiktokPopupWebView.canGoBack()) {
-                tiktokPopupWebView.goBack();
-            } else {
-                closeTikTokPopup();
-            }
         } else if (zone3Page != 0) {
             switchZone3Page(0, 1);
         } else if (customVideoView != null && customVideoCallback != null) {
@@ -2931,6 +2911,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         kvmRunning = false;
+        stopTikTokPcStream(false);
         releaseActiveCameraSync();
         if (cameraThread != null) {
             try { cameraThread.quitSafely(); } catch (Exception ignored) {}

@@ -7,10 +7,12 @@ mod ime_hook;
 mod kvm_bridge;
 mod phone;
 mod sensors;
+mod tiktok_stream;
 mod tray_session;
 mod win_ctrl;
 
 use audio::{AudioController, AudioState};
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -22,6 +24,7 @@ use futures_core::Stream;
 use gpu::{GpuInfo, GpuMonitor};
 use phone::{PhoneBridge, PhonePower, PhoneTelemetryReport};
 use sensors::{ExtraSensors, MediaNowPlaying};
+use tiktok_stream::TikTokStreamer;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::net::{SocketAddr, UdpSocket};
@@ -112,6 +115,7 @@ struct AppState {
     metrics_rx: watch::Receiver<String>,
     audio: AudioController,
     phone: PhoneBridge,
+    tiktok: TikTokStreamer,
     config: Arc<Mutex<HubConfig>>,
     data_dir: PathBuf,
     screenshots_dir: PathBuf,
@@ -300,7 +304,7 @@ async fn route_audio_switch(
     Ok(Json(res))
 }
 
-// ===== TIKTOK SPLIT-SCREEN TOGGLE IN ZONE 3 =====
+// ===== TIKTOK PC STREAM TOGGLE IN ZONE 3 =====
 async fn route_phone_tiktok_split(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -308,15 +312,146 @@ async fn route_phone_tiktok_split(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     verify_pin(addr, &headers, &st.config)?;
     let phone = st.phone.clone();
-    let (ok, active, message) =
-        tokio::task::spawn_blocking(move || phone.toggle_tiktok_split())
-            .await
-            .unwrap_or((false, false, "Lỗi gọi ADB.".into()));
+    let tiktok = st.tiktok.clone();
+    let (ok, active, message) = tokio::task::spawn_blocking(move || {
+        let (ok, active, msg) = phone.toggle_tiktok_split();
+        if ok {
+            if active {
+                tiktok.start(true);
+            } else {
+                tiktok.stop(false);
+            }
+        }
+        (ok, active, msg)
+    })
+    .await
+    .unwrap_or((false, false, "Lỗi gọi ADB.".into()));
     Ok(Json(serde_json::json!({
         "ok": ok,
         "active": active,
         "message": message
     })))
+}
+
+// ===== TIKTOK PC -> PHONE 360x640 ULTRA-LIGHT STREAM ROUTES =====
+#[derive(Deserialize, Default)]
+struct TikTokStartReq {
+    #[serde(default = "default_true")]
+    launch: bool,
+}
+
+async fn route_tiktok_start(
+    State(st): State<AppState>,
+    body: Option<Json<TikTokStartReq>>,
+) -> Json<serde_json::Value> {
+    let launch = body.map(|b| b.launch).unwrap_or(true);
+    let tt = st.tiktok.clone();
+    let res = tokio::task::spawn_blocking(move || tt.start(launch))
+        .await
+        .unwrap_or_default();
+    Json(serde_json::json!({ "ok": true, "status": res }))
+}
+
+#[derive(Deserialize, Default)]
+struct TikTokStopReq {
+    #[serde(default)]
+    close_window: bool,
+}
+
+async fn route_tiktok_stop(
+    State(st): State<AppState>,
+    body: Option<Json<TikTokStopReq>>,
+) -> Json<serde_json::Value> {
+    let close = body.map(|b| b.close_window).unwrap_or(false);
+    let tt = st.tiktok.clone();
+    let res = tokio::task::spawn_blocking(move || tt.stop(close))
+        .await
+        .unwrap_or_default();
+    Json(serde_json::json!({ "ok": true, "status": res }))
+}
+
+async fn route_tiktok_status(State(st): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!(st.tiktok.get_status()))
+}
+
+#[derive(Deserialize)]
+struct TikTokInputReq {
+    action: String,
+    nx: Option<f32>,
+    ny: Option<f32>,
+}
+
+async fn route_tiktok_input(
+    State(st): State<AppState>,
+    Json(body): Json<TikTokInputReq>,
+) -> Json<serde_json::Value> {
+    let tt = st.tiktok.clone();
+    let ok = tokio::task::spawn_blocking(move || tt.send_input(&body.action, body.nx, body.ny))
+        .await
+        .unwrap_or(false);
+    Json(serde_json::json!({ "ok": ok }))
+}
+
+async fn route_tiktok_raw(State(st): State<AppState>) -> Response {
+    let (rx, guard) = st.tiktok.subscribe();
+    let stream = async_stream_raw(rx, guard);
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+fn async_stream_raw(
+    rx: watch::Receiver<Arc<Vec<u8>>>,
+    guard: tiktok_stream::ViewerGuard,
+) -> impl Stream<Item = Result<Bytes, Infallible>> {
+    use tokio_stream::wrappers::WatchStream;
+    use tokio_stream::StreamExt;
+    let _hold = guard;
+    WatchStream::new(rx).filter_map(move |frame| {
+        let _keep = &_hold;
+        if frame.is_empty() {
+            return None;
+        }
+        let len = frame.len() as u32;
+        let mut out = Vec::with_capacity(4 + frame.len());
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&frame);
+        Some(Ok(Bytes::from(out)))
+    })
+}
+
+async fn route_tiktok_mjpeg(State(st): State<AppState>) -> Response {
+    let (rx, guard) = st.tiktok.subscribe();
+    use tokio_stream::wrappers::WatchStream;
+    use tokio_stream::StreamExt;
+    let stream = WatchStream::new(rx).filter_map(move |frame| {
+        let _keep = &guard;
+        if frame.is_empty() {
+            return None;
+        }
+        let hdr = format!(
+            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+            frame.len()
+        );
+        let mut out = Vec::with_capacity(hdr.len() + frame.len() + 2);
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(&frame);
+        out.extend_from_slice(b"\r\n");
+        Some(Ok::<Bytes, Infallible>(Bytes::from(out)))
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "multipart/x-mixed-replace; boundary=frame".to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
 }
 
 // ===== PC QUICK MEDIA / LOCK / SCREENSHOT =====
@@ -829,10 +964,13 @@ async fn main() {
         }
     });
 
+    let tiktok = TikTokStreamer::new(data_dir.clone());
+
     let state = AppState {
         metrics_rx,
         audio,
         phone,
+        tiktok,
         config: Arc::new(Mutex::new(initial_cfg)),
         data_dir,
         screenshots_dir,
@@ -849,6 +987,12 @@ async fn main() {
         .route("/api/audio/mute", post(route_audio_mute))
         .route("/api/audio/switch", post(route_audio_switch))
         .route("/api/phone/tiktok_split", post(route_phone_tiktok_split))
+        .route("/api/tiktok/start", post(route_tiktok_start))
+        .route("/api/tiktok/stop", post(route_tiktok_stop))
+        .route("/api/tiktok/status", get(route_tiktok_status))
+        .route("/api/tiktok/input", post(route_tiktok_input))
+        .route("/api/tiktok/raw", get(route_tiktok_raw))
+        .route("/api/tiktok/mjpeg", get(route_tiktok_mjpeg))
         .route("/api/pc/action", post(route_pc_action))
         .route("/api/phone/frame", get(route_phone_frame))
         .route("/api/phone/apps", get(route_phone_apps))
