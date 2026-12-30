@@ -14,6 +14,7 @@ mod win_ctrl;
 
 use audio::{AudioController, AudioState};
 use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -429,6 +430,31 @@ fn async_stream_raw(
         out.extend_from_slice(&frame);
         Some(Ok(Bytes::from(out)))
     })
+}
+
+async fn route_tiktok_audio_in(
+    ws: WebSocketUpgrade,
+    State(st): State<AppState>,
+) -> Response {
+    let audio = st.tiktok_audio.clone();
+    ws.on_upgrade(move |socket| handle_tiktok_audio_ws(socket, audio))
+}
+
+async fn handle_tiktok_audio_ws(mut socket: WebSocket, audio: TikTokAudioStreamer) {
+    audio.set_ext_connected(true);
+    while let Some(Ok(msg)) = socket.recv().await {
+        match msg {
+            WsMessage::Binary(bin) => {
+                audio.push_ext_pcm(bin.to_vec());
+            }
+            WsMessage::Text(txt) => {
+                audio.set_ext_info(txt.to_string());
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    audio.set_ext_connected(false);
 }
 
 async fn route_tiktok_audio(State(st): State<AppState>) -> Response {
@@ -1023,6 +1049,7 @@ async fn main() {
         .route("/api/tiktok/input", post(route_tiktok_input))
         .route("/api/tiktok/raw", get(route_tiktok_raw))
         .route("/api/tiktok/audio", get(route_tiktok_audio))
+        .route("/api/tiktok/audio_in", get(route_tiktok_audio_in))
         .route("/api/tiktok/mjpeg", get(route_tiktok_mjpeg))
         .route("/api/pc/action", post(route_pc_action))
         .route("/api/phone/frame", get(route_phone_frame))

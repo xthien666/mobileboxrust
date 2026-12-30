@@ -23,7 +23,7 @@ use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetClientRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetWindowPos,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetWindowPos,
     ShowWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE,
     SW_SHOWNOACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEWHEEL,
@@ -288,8 +288,330 @@ fn capture_window_jpeg_360x640(hwnd: HWND) -> Option<Vec<u8>> {
     }
 }
 
+const EXT_MANIFEST_JSON: &str = r#"{
+  "manifest_version": 3,
+  "name": "PC Hub TikTok Isolated Phone Audio",
+  "version": "1.2",
+  "permissions": ["declarativeNetRequest"],
+  "host_permissions": [
+    "*://*/*",
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "bg.js"
+  },
+  "declarative_net_request": {
+    "rule_resources": [{
+      "id": "cors_rules",
+      "enabled": true,
+      "path": "rules.json"
+    }]
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.tiktok.com/*"],
+      "js": ["cors_patch.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": ["*://*.tiktok.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}"#;
+
+const EXT_CORS_PATCH_JS: &str = r#"(function () {
+  "use strict";
+  if (window.__pchubCorsPatched) return;
+  window.__pchubCorsPatched = true;
+  var origCreate = Document.prototype.createElement;
+  Document.prototype.createElement = function (tag, opts) {
+    var el = origCreate.call(this, tag, opts);
+    if (typeof tag === "string") {
+      var t = tag.toLowerCase();
+      if (t === "video" || t === "audio") {
+        try { el.crossOrigin = "use-credentials"; } catch (_) {}
+      }
+    }
+    return el;
+  };
+  var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src");
+  if (desc && desc.set && desc.get) {
+    Object.defineProperty(HTMLMediaElement.prototype, "src", {
+      configurable: true,
+      get: function () { return desc.get.call(this); },
+      set: function (val) {
+        if (typeof val === "string" && val.indexOf("http") === 0 && !this.crossOrigin) {
+          try { this.crossOrigin = "use-credentials"; } catch (_) {}
+        }
+        return desc.set.call(this, val);
+      }
+    });
+  }
+})();
+"#;
+
+const EXT_RULES_JSON: &str = r#"[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "responseHeaders": [
+        { "header": "Access-Control-Allow-Origin", "operation": "set", "value": "https://www.tiktok.com" },
+        { "header": "Access-Control-Allow-Credentials", "operation": "set", "value": "true" }
+      ]
+    },
+    "condition": {
+      "initiatorDomains": ["tiktok.com"],
+      "resourceTypes": ["media"]
+    }
+  }
+]"#;
+
+const EXT_BG_JS: &str = r#"let ws = null;
+let connecting = false;
+let lastInfo = "sw_started";
+
+function connectWs() {
+  if (connecting) return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  connecting = true;
+  try {
+    ws = new WebSocket("ws://127.0.0.1:8765/api/tiktok/audio_in");
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      connecting = false;
+      try { ws.send(lastInfo); } catch (_) {}
+    };
+    ws.onclose = () => {
+      connecting = false;
+      ws = null;
+      setTimeout(connectWs, 1200);
+    };
+    ws.onerror = () => {
+      connecting = false;
+      try { if (ws) ws.close(); } catch (_) {}
+    };
+  } catch (_) {
+    connecting = false;
+    setTimeout(connectWs, 1500);
+  }
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const len = bin.length;
+  const u8 = new Uint8Array(len);
+  for (let i = 0; i < len; i++) u8[i] = bin.charCodeAt(i);
+  return u8;
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "pchub-pcm") return;
+  connectWs();
+  port.onMessage.addListener((msg) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      connectWs();
+      return;
+    }
+    if (msg && msg.pcm) {
+      try {
+        const u8 = b64ToBytes(msg.pcm);
+        ws.send(u8.buffer);
+      } catch (_) {}
+    } else if (msg && msg.info) {
+      lastInfo = msg.info;
+      try { ws.send(msg.info); } catch (_) {}
+    }
+  });
+});
+
+connectWs();
+"#;
+
+const EXT_CONTENT_JS: &str = r#"(function () {
+  "use strict";
+  if (window.__pchubAudioBridge) return;
+  window.__pchubAudioBridge = true;
+
+  var ctx = null;
+  var proc = null;
+  var zeroGain = null;
+  var port = null;
+  var hooked = new WeakSet();
+  var hookedCount = 0;
+  var lastPeak = 0;
+  var packetsSent = 0;
+
+  function ensurePort() {
+    if (port) return port;
+    try {
+      port = chrome.runtime.connect({ name: "pchub-pcm" });
+      port.onDisconnect.addListener(function () {
+        port = null;
+        setTimeout(ensurePort, 800);
+      });
+    } catch (_) {
+      port = null;
+    }
+    return port;
+  }
+
+  function u8ToB64(u8) {
+    var parts = [];
+    var step = 4096;
+    for (var i = 0; i < u8.length; i += step) {
+      parts.push(String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + step, u8.length))));
+    }
+    return btoa(parts.join(""));
+  }
+
+  function ensureAudioGraph() {
+    if (ctx) {
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(function () {});
+      }
+      return;
+    }
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      ctx = new AC({ sampleRate: 48000 });
+      // ScriptProcessorNode (2048 frames ~= 42ms) -> Stereo f32 -> i16 PCM -> bg.js -> WebSocket -> Phone!
+      // CRITICAL: Connect output to zeroGain (gain = 0.0) -> PC SPEAKERS / CS2 HEADSET STAY 100% SILENT!!
+      proc = ctx.createScriptProcessor(2048, 2, 2);
+      zeroGain = ctx.createGain();
+      zeroGain.gain.value = 0.0;
+      proc.connect(zeroGain);
+      zeroGain.connect(ctx.destination);
+
+      proc.onaudioprocess = function (ev) {
+        var p = ensurePort();
+        if (!p) return;
+        var inL = ev.inputBuffer.getChannelData(0);
+        var inR = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : inL;
+        var len = inL.length;
+        var buf = new Int16Array(len * 2);
+        var pk = 0;
+        for (var i = 0; i < len; i++) {
+          var l = inL[i];
+          var r = inR[i];
+          if (l > 1) l = 1; else if (l < -1) l = -1;
+          if (r > 1) r = 1; else if (r < -1) r = -1;
+          var il = (l * 32767) | 0;
+          var ir = (r * 32767) | 0;
+          var al = il < 0 ? -il : il;
+          var ar = ir < 0 ? -ir : ir;
+          if (al > pk) pk = al;
+          if (ar > pk) pk = ar;
+          buf[i * 2] = il;
+          buf[i * 2 + 1] = ir;
+        }
+        lastPeak = pk;
+        if (pk > 4) {
+          packetsSent++;
+          try {
+            var u8 = new Uint8Array(buf.buffer);
+            p.postMessage({ pcm: u8ToB64(u8) });
+          } catch (_) {
+            port = null;
+          }
+        }
+      };
+    } catch (_) {}
+  }
+
+  function hookVideo(v) {
+    if (!v || hooked.has(v)) return;
+    hooked.add(v);
+    hookedCount++;
+
+    var attach = function () {
+      ensureAudioGraph();
+      if (!ctx || !proc) return;
+      if (!v.__pchubNode) {
+        try {
+          // Detach media element from PC default speaker and route ONLY into our zeroGain -> phone bridge!
+          var src = ctx.createMediaElementSource(v);
+          src.connect(proc);
+          v.__pchubNode = src;
+        } catch (_) {}
+      }
+      if (!v.__pchubUnmuted) {
+        v.__pchubUnmuted = true;
+        try {
+          v.muted = false;
+          if (v.volume === 0) v.volume = 1.0;
+        } catch (_) {}
+      }
+    };
+
+    // Attach immediately so ZERO audio leaks to PC speaker even on first frame!
+    attach();
+    v.addEventListener("play", attach);
+    v.addEventListener("playing", attach);
+    v.addEventListener("loadeddata", attach);
+  }
+
+  function reportStatus() {
+    var p = ensurePort();
+    if (!p) return;
+    var vids = document.querySelectorAll("video, audio");
+    var v = vids.length > 0 ? vids[0] : null;
+    var vState = v
+      ? ("v=" + vids.length + " paused=" + v.paused + " muted=" + v.muted + " vol=" + v.volume.toFixed(2) + " src=" + (v.currentSrc || "").slice(0, 32))
+      : "v=0";
+    var info = "hooked=" + hookedCount + " ctx=" + (ctx ? ctx.state : "none") + " pk=" + lastPeak + " sent=" + packetsSent + " " + vState;
+    try { p.postMessage({ info: info }); } catch (_) { port = null; }
+  }
+
+  function scan() {
+    var vids = document.querySelectorAll("video, audio");
+    for (var i = 0; i < vids.length; i++) hookVideo(vids[i]);
+    if (ctx && ctx.state === "suspended") ctx.resume().catch(function () {});
+    reportStatus();
+  }
+
+  ensurePort();
+  var mo = new MutationObserver(function () {
+    var vids = document.querySelectorAll("video, audio");
+    for (var i = 0; i < vids.length; i++) hookVideo(vids[i]);
+  });
+  var startObs = function () {
+    scan();
+    if (document.documentElement) {
+      mo.observe(document.documentElement, { childList: true, subtree: true });
+    }
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", startObs);
+  } else {
+    startObs();
+  }
+  setInterval(scan, 1000);
+  document.addEventListener("click", ensureAudioGraph, true);
+  document.addEventListener("keydown", ensureAudioGraph, true);
+})();
+"#;
+
+fn ensure_audio_extension(data_dir: &PathBuf) -> PathBuf {
+    let ext_dir = data_dir.join("tiktok-audio-ext");
+    let _ = std::fs::create_dir_all(&ext_dir);
+    let _ = std::fs::write(ext_dir.join("manifest.json"), EXT_MANIFEST_JSON);
+    let _ = std::fs::write(ext_dir.join("rules.json"), EXT_RULES_JSON);
+    let _ = std::fs::write(ext_dir.join("cors_patch.js"), EXT_CORS_PATCH_JS);
+    let _ = std::fs::write(ext_dir.join("bg.js"), EXT_BG_JS);
+    let _ = std::fs::write(ext_dir.join("content.js"), EXT_CONTENT_JS);
+    ext_dir
+}
+
 impl TikTokStreamer {
     pub fn new(data_dir: PathBuf) -> Self {
+        let _ = ensure_audio_extension(&data_dir);
         let (frame_tx, frame_rx) = watch::channel(Arc::new(Vec::new()));
         let s = Self {
             data_dir,
@@ -317,33 +639,6 @@ impl TikTokStreamer {
         )
     }
 
-    pub fn current_pid(&self) -> u32 {
-        let mut raw = self.hwnd_raw.lock().map(|v| *v).unwrap_or(0);
-        if raw == 0 {
-            if let Some(h) = find_tiktok_hwnd() {
-                raw = h.0 as isize;
-                if let Ok(mut hr) = self.hwnd_raw.lock() {
-                    *hr = raw;
-                }
-            }
-        }
-        if raw == 0 {
-            return 0;
-        }
-        let h = HWND(raw as *mut core::ffi::c_void);
-        let mut pid = 0u32;
-        unsafe {
-            if IsWindow(h).as_bool() {
-                let _ = GetWindowThreadProcessId(h, Some(&mut pid));
-            }
-        }
-        pid
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Relaxed)
-    }
-
     pub fn get_status(&self) -> TikTokStreamStatus {
         let mut st = self.status.lock().map(|s| s.clone()).unwrap_or_default();
         st.active = self.active.load(Ordering::Relaxed);
@@ -358,7 +653,9 @@ impl TikTokStreamer {
             if let Some(browser) = find_browser_exe() {
                 let profile_dir = self.data_dir.join("tiktok-pc-profile");
                 let _ = std::fs::create_dir_all(&profile_dir);
+                let ext_dir = ensure_audio_extension(&self.data_dir);
                 let user_data_arg = format!("--user-data-dir={}", profile_dir.display());
+                let ext_arg = format!("--load-extension={}", ext_dir.display());
                 let _ = Command::new(browser)
                     .args([
                         "--app=https://www.tiktok.com/foryou",
@@ -366,6 +663,9 @@ impl TikTokStreamer {
                         "--window-position=1420,40",
                         "--no-first-run",
                         "--no-default-browser-check",
+                        "--autoplay-policy=no-user-gesture-required",
+                        "--disable-features=BraveP3A,BraveLocalhostAccessPermission",
+                        &ext_arg,
                         &user_data_arg,
                     ])
                     .creation_flags(CREATE_NO_WINDOW)
@@ -397,7 +697,7 @@ impl TikTokStreamer {
                     0,
                     0,
                     430,
-                    770,
+                    806,
                     SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
