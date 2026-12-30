@@ -22,9 +22,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GetClientRect, GetWindowTextLengthW, GetWindowTextW,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetWindowPos,
-    ShowWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE,
+    EnumWindows, FindWindowExW, GetClientRect, GetForegroundWindow, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SetWindowPos, ShowWindow, HWND_BOTTOM, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     SW_SHOWNOACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEWHEEL,
 };
@@ -291,7 +291,7 @@ fn capture_window_jpeg_360x640(hwnd: HWND) -> Option<Vec<u8>> {
 const EXT_MANIFEST_JSON: &str = r#"{
   "manifest_version": 3,
   "name": "PC Hub TikTok Isolated Phone Audio",
-  "version": "1.2",
+  "version": "1.3",
   "permissions": ["declarativeNetRequest"],
   "host_permissions": [
     "*://*/*",
@@ -328,30 +328,101 @@ const EXT_CORS_PATCH_JS: &str = r#"(function () {
   "use strict";
   if (window.__pchubCorsPatched) return;
   window.__pchubCorsPatched = true;
+
+  function ensureCo(el) {
+    if (!el) return;
+    try {
+      if (!el.getAttribute || !el.getAttribute("crossorigin")) {
+        el.setAttribute("crossorigin", "use-credentials");
+      }
+    } catch (_) {}
+  }
+
+  function isMediaTag(tag) {
+    if (typeof tag !== "string") return false;
+    var t = tag.toLowerCase();
+    return t === "video" || t === "audio";
+  }
+
   var origCreate = Document.prototype.createElement;
   Document.prototype.createElement = function (tag, opts) {
     var el = origCreate.call(this, tag, opts);
-    if (typeof tag === "string") {
-      var t = tag.toLowerCase();
-      if (t === "video" || t === "audio") {
-        try { el.crossOrigin = "use-credentials"; } catch (_) {}
-      }
-    }
+    if (isMediaTag(tag)) ensureCo(el);
     return el;
   };
-  var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src");
-  if (desc && desc.set && desc.get) {
+
+  var origCreateNS = Document.prototype.createElementNS;
+  Document.prototype.createElementNS = function (ns, tag, opts) {
+    var el = origCreateNS.call(this, ns, tag, opts);
+    if (isMediaTag(tag)) ensureCo(el);
+    return el;
+  };
+
+  // Prevent TikTok/xgplayer from wiping crossOrigin on recycled <video> elements!
+  var origRemoveAttr = Element.prototype.removeAttribute;
+  Element.prototype.removeAttribute = function (name) {
+    if (typeof name === "string" && name.toLowerCase() === "crossorigin"
+        && (this instanceof HTMLMediaElement)) {
+      return;
+    }
+    return origRemoveAttr.call(this, name);
+  };
+
+  var origSetAttr = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function (name, val) {
+    if (typeof name === "string") {
+      var low = name.toLowerCase();
+      if (low === "crossorigin" && (this instanceof HTMLMediaElement)) {
+        if (!val) val = "use-credentials";
+      } else if (low === "src" && (this instanceof HTMLMediaElement)) {
+        if (typeof val === "string" && val.indexOf("http") === 0) ensureCo(this);
+      }
+    }
+    return origSetAttr.call(this, name, val);
+  };
+
+  var srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src");
+  if (srcDesc && srcDesc.set && srcDesc.get) {
     Object.defineProperty(HTMLMediaElement.prototype, "src", {
       configurable: true,
-      get: function () { return desc.get.call(this); },
+      get: function () { return srcDesc.get.call(this); },
       set: function (val) {
-        if (typeof val === "string" && val.indexOf("http") === 0 && !this.crossOrigin) {
-          try { this.crossOrigin = "use-credentials"; } catch (_) {}
-        }
-        return desc.set.call(this, val);
+        if (typeof val === "string" && val.indexOf("http") === 0) ensureCo(this);
+        return srcDesc.set.call(this, val);
       }
     });
   }
+
+  var coDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "crossOrigin");
+  if (coDesc && coDesc.set && coDesc.get) {
+    Object.defineProperty(HTMLMediaElement.prototype, "crossOrigin", {
+      configurable: true,
+      get: function () { return coDesc.get.call(this); },
+      set: function (val) {
+        if (!val) val = "use-credentials";
+        return coDesc.set.call(this, val);
+      }
+    });
+  }
+
+  // Attach detached new Audio() / <video> elements into a hidden DOM host on play() so content.js hooks slideshows too!
+  var origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function () {
+    try {
+      if (!this.isConnected && document.documentElement) {
+        var host = document.getElementById("__pchub_media_host");
+        if (!host) {
+          host = origCreate.call(document, "div");
+          host.id = "__pchub_media_host";
+          host.style.display = "none";
+          document.documentElement.appendChild(host);
+        }
+        ensureCo(this);
+        host.appendChild(this);
+      }
+    } catch (_) {}
+    return origPlay.apply(this, arguments);
+  };
 })();
 "#;
 
@@ -447,6 +518,8 @@ const EXT_CONTENT_JS: &str = r#"(function () {
   var hookedCount = 0;
   var lastPeak = 0;
   var packetsSent = 0;
+  var lastSendMs = 0;
+  var keepAliveB64 = null;
 
   function ensurePort() {
     if (port) return port;
@@ -512,68 +585,90 @@ const EXT_CONTENT_JS: &str = r#"(function () {
           buf[i * 2 + 1] = ir;
         }
         lastPeak = pk;
+        var now = Date.now();
         if (pk > 4) {
           packetsSent++;
+          lastSendMs = now;
           try {
             var u8 = new Uint8Array(buf.buffer);
             p.postMessage({ pcm: u8ToB64(u8) });
           } catch (_) {
             port = null;
           }
+        } else if (now - lastSendMs >= 2500) {
+          // Gentle 10ms keepalive silence during pause/scroll so Android AudioTrack HTTP stream never times out!
+          lastSendMs = now;
+          if (!keepAliveB64) keepAliveB64 = u8ToB64(new Uint8Array(1920));
+          try { p.postMessage({ pcm: keepAliveB64 }); } catch (_) { port = null; }
         }
       };
     } catch (_) {}
   }
 
+  function keepPlayingUnmuted(v) {
+    if (!v || v.paused) return;
+    // PC speaker is ALWAYS silent (zeroGain=0), phone controls mute/volume directly!
+    // Always keep actively playing TikTok videos unmuted so recycled <video> #2, #3, #4... NEVER lose audio!
+    try {
+      if (v.muted) v.muted = false;
+      if (v.volume < 0.05) v.volume = 0.85;
+    } catch (_) {}
+  }
+
   function hookVideo(v) {
-    if (!v || hooked.has(v)) return;
-    hooked.add(v);
-    hookedCount++;
+    if (!v) return;
+    if (!hooked.has(v)) {
+      hooked.add(v);
+      hookedCount++;
 
-    var attach = function () {
-      ensureAudioGraph();
-      if (!ctx || !proc) return;
-      if (!v.__pchubNode) {
-        try {
-          // Detach media element from PC default speaker and route ONLY into our zeroGain -> phone bridge!
-          var src = ctx.createMediaElementSource(v);
-          src.connect(proc);
-          v.__pchubNode = src;
-        } catch (_) {}
-      }
-      if (!v.__pchubUnmuted) {
-        v.__pchubUnmuted = true;
-        try {
-          v.muted = false;
-          if (v.volume === 0) v.volume = 1.0;
-        } catch (_) {}
-      }
-    };
+      var attach = function () {
+        ensureAudioGraph();
+        if (ctx && proc && !v.__pchubNode) {
+          try {
+            // Detach media element from PC default speaker and route ONLY into our zeroGain -> phone bridge!
+            var src = ctx.createMediaElementSource(v);
+            src.connect(proc);
+            v.__pchubNode = src;
+          } catch (_) {}
+        }
+        keepPlayingUnmuted(v);
+      };
 
-    // Attach immediately so ZERO audio leaks to PC speaker even on first frame!
-    attach();
-    v.addEventListener("play", attach);
-    v.addEventListener("playing", attach);
-    v.addEventListener("loadeddata", attach);
+      // Attach immediately so ZERO audio leaks to PC speaker even on first frame!
+      attach();
+      v.addEventListener("play", attach);
+      v.addEventListener("playing", attach);
+      v.addEventListener("canplay", attach);
+      v.addEventListener("loadeddata", attach);
+      v.addEventListener("volumechange", function () { keepPlayingUnmuted(v); });
+    } else {
+      keepPlayingUnmuted(v);
+    }
   }
 
   function reportStatus() {
     var p = ensurePort();
     if (!p) return;
     var vids = document.querySelectorAll("video, audio");
-    var v = vids.length > 0 ? vids[0] : null;
+    var active = null;
+    for (var i = 0; i < vids.length; i++) {
+      if (!vids[i].paused) { active = vids[i]; break; }
+    }
+    var v = active || (vids.length > 0 ? vids[0] : null);
     var vState = v
-      ? ("v=" + vids.length + " paused=" + v.paused + " muted=" + v.muted + " vol=" + v.volume.toFixed(2) + " src=" + (v.currentSrc || "").slice(0, 32))
+      ? ("v=" + vids.length + " paused=" + v.paused + " muted=" + v.muted + " vol=" + v.volume.toFixed(2) + " co=" + (v.crossOrigin || "null") + " src=" + (v.currentSrc || "").slice(0, 32))
       : "v=0";
     var info = "hooked=" + hookedCount + " ctx=" + (ctx ? ctx.state : "none") + " pk=" + lastPeak + " sent=" + packetsSent + " " + vState;
     try { p.postMessage({ info: info }); } catch (_) { port = null; }
   }
 
+  var tickCount = 0;
   function scan() {
     var vids = document.querySelectorAll("video, audio");
     for (var i = 0; i < vids.length; i++) hookVideo(vids[i]);
     if (ctx && ctx.state === "suspended") ctx.resume().catch(function () {});
-    reportStatus();
+    tickCount++;
+    if (tickCount % 3 === 0) reportStatus();
   }
 
   ensurePort();
@@ -583,6 +678,7 @@ const EXT_CONTENT_JS: &str = r#"(function () {
   });
   var startObs = function () {
     scan();
+    reportStatus();
     if (document.documentElement) {
       mo.observe(document.documentElement, { childList: true, subtree: true });
     }
@@ -592,7 +688,7 @@ const EXT_CONTENT_JS: &str = r#"(function () {
   } else {
     startObs();
   }
-  setInterval(scan, 1000);
+  setInterval(scan, 350);
   document.addEventListener("click", ensureAudioGraph, true);
   document.addEventListener("keydown", ensureAudioGraph, true);
 })();
@@ -664,7 +760,10 @@ impl TikTokStreamer {
                         "--no-first-run",
                         "--no-default-browser-check",
                         "--autoplay-policy=no-user-gesture-required",
-                        "--disable-features=BraveP3A,BraveLocalhostAccessPermission",
+                        "--disable-backgrounding-occluded-windows",
+                        "--disable-renderer-backgrounding",
+                        "--disable-background-timer-throttling",
+                        "--disable-features=CalculateNativeWinOcclusion,BraveP3A,BraveLocalhostAccessPermission",
                         &ext_arg,
                         &user_data_arg,
                     ])
@@ -687,19 +786,28 @@ impl TikTokStreamer {
         if let Some(h) = hwnd.take() {
             unsafe {
                 if IsIconic(h).as_bool() {
-                    let _ = ShowWindow(h, SW_RESTORE);
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                    let _ = SetWindowPos(
+                        h,
+                        HWND_BOTTOM,
+                        -2400,
+                        40,
+                        430,
+                        806,
+                        SWP_NOACTIVATE,
+                    );
                 } else {
                     let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                    let _ = SetWindowPos(
+                        h,
+                        HWND_TOP,
+                        0,
+                        0,
+                        430,
+                        806,
+                        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
                 }
-                let _ = SetWindowPos(
-                    h,
-                    HWND_TOP,
-                    0,
-                    0,
-                    430,
-                    806,
-                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
-                );
             }
             if let Ok(mut hr) = self.hwnd_raw.lock() {
                 *hr = h.0 as isize;
@@ -883,14 +991,39 @@ impl TikTokStreamer {
                 let hwnd = HWND(cur_raw as *mut core::ffi::c_void);
                 let is_min = unsafe { IsIconic(hwnd).as_bool() };
                 if is_min {
-                    if let Ok(mut st) = status.lock() {
-                        st.window_found = true;
-                        st.minimized = true;
-                        st.fps = 0;
-                        st.message = "Cửa sổ TikTok trên PC đang bị thu nhỏ — hãy mở lên (có thể để ẩn sau cửa sổ khác).".into();
+                    // User clicked Minimize (-) to hide TikTok while gaming/working!
+                    // Silently rescue to off-screen (-2400, 40) WITHOUT stealing PC focus so 22 FPS + audio keep running!
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_BOTTOM,
+                            -2400,
+                            40,
+                            430,
+                            806,
+                            SWP_NOACTIVATE,
+                        );
                     }
-                    thread::sleep(Duration::from_millis(350));
+                    thread::sleep(Duration::from_millis(120));
                     continue;
+                }
+                // If user explicitly clicks TikTok taskbar icon to view/login while parked off-screen, bring it back on-screen!
+                unsafe {
+                    if GetForegroundWindow() == hwnd {
+                        let mut wr = RECT::default();
+                        if GetWindowRect(hwnd, &mut wr).is_ok() && wr.left < -800 {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOP,
+                                1420,
+                                40,
+                                430,
+                                806,
+                                SWP_NOZORDER,
+                            );
+                        }
+                    }
                 }
 
                 if let Some(jpg) = capture_window_jpeg_360x640(hwnd) {

@@ -1,6 +1,6 @@
 use axum::body::Bytes;
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
@@ -20,7 +20,7 @@ pub struct AudioStreamDiag {
 #[derive(Clone)]
 pub struct TikTokAudioStreamer {
     viewers: Arc<AtomicUsize>,
-    ext_connected: Arc<AtomicBool>,
+    ext_conns: Arc<AtomicUsize>,
     frames_in: Arc<AtomicU64>,
     last_peak: Arc<AtomicUsize>,
     last_rx_ms: Arc<AtomicU64>,
@@ -50,7 +50,7 @@ impl TikTokAudioStreamer {
         let (tx, _) = broadcast::channel(96);
         Self {
             viewers: Arc::new(AtomicUsize::new(0)),
-            ext_connected: Arc::new(AtomicBool::new(false)),
+            ext_conns: Arc::new(AtomicUsize::new(0)),
             frames_in: Arc::new(AtomicU64::new(0)),
             last_peak: Arc::new(AtomicUsize::new(0)),
             last_rx_ms: Arc::new(AtomicU64::new(0)),
@@ -63,9 +63,16 @@ impl TikTokAudioStreamer {
     }
 
     pub fn set_ext_connected(&self, connected: bool) {
-        self.ext_connected.store(connected, Ordering::Relaxed);
+        let now_cnt = if connected {
+            self.ext_conns.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.ext_conns
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)))
+                .map(|old| old.saturating_sub(1))
+                .unwrap_or(0)
+        };
         if let Ok(mut d) = self.diag.lock() {
-            d.ext_connected = connected;
+            d.ext_connected = now_cnt > 0;
         }
     }
 
@@ -99,7 +106,7 @@ impl TikTokAudioStreamer {
     pub fn get_diag(&self) -> AudioStreamDiag {
         let mut d = self.diag.lock().map(|v| v.clone()).unwrap_or_default();
         d.viewers = self.viewers.load(Ordering::Relaxed);
-        d.ext_connected = self.ext_connected.load(Ordering::Relaxed);
+        d.ext_connected = self.ext_conns.load(Ordering::Relaxed) > 0;
         d.frames_in = self.frames_in.load(Ordering::Relaxed);
         d.peak_amp = self.last_peak.load(Ordering::Relaxed) as u16;
         d
