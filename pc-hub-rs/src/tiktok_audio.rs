@@ -51,8 +51,8 @@ fn now_ms() -> u64 {
 
 impl TikTokAudioStreamer {
     pub fn new(_tiktok: TikTokStreamer) -> Self {
-        // Tight 4-slot broadcast buffer (~170ms max at 42.6ms/chunk) so audio never builds stale lag!
-        let (tx, _) = broadcast::channel(4);
+        // 8-slot broadcast buffer (~340ms ceiling at 42.6ms/chunk): absorbs brief jitter without multi-second lag!
+        let (tx, _) = broadcast::channel(8);
         let (cmd_tx, _) = broadcast::channel(16);
         Self {
             viewers: Arc::new(AtomicUsize::new(0)),

@@ -344,7 +344,7 @@ fn capture_window_jpeg_360x640(hwnd: HWND) -> Option<Vec<u8>> {
 const EXT_MANIFEST_JSON: &str = r#"{
   "manifest_version": 3,
   "name": "PC Hub TikTok Isolated Phone Audio",
-  "version": "1.5",
+  "version": "1.6",
   "permissions": ["declarativeNetRequest", "tabs"],
   "host_permissions": [
     "*://*/*",
@@ -579,7 +579,7 @@ chrome.runtime.onConnect.addListener((port) => {
       return;
     }
     if (msg && msg.pcm) {
-      if (ws.bufferedAmount > 16384) return;
+      if (ws.bufferedAmount > 32768) return;
       try {
         const u8 = b64ToBytes(msg.pcm);
         ws.send(u8.buffer);
@@ -629,6 +629,38 @@ const EXT_CONTENT_JS: &str = r#"(function () {
     return best || vids[0];
   }
 
+  function findScrollableContainer(startEl) {
+    var el = startEl;
+    while (el && el !== document.body && el !== document.documentElement) {
+      try {
+        var st = getComputedStyle(el);
+        if ((st.overflowY === "auto" || st.overflowY === "scroll")
+            && el.scrollHeight > el.clientHeight + 80) {
+          return el;
+        }
+      } catch (_) {}
+      el = el.parentElement;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+
+  function findClosestVisible(selector) {
+    var els = document.querySelectorAll(selector);
+    if (!els.length) return null;
+    var best = null;
+    var bestDist = 1e9;
+    var midY = (window.innerHeight || 760) * 0.5;
+    for (var i = 0; i < els.length; i++) {
+      var r = els[i].getBoundingClientRect();
+      if (r.width < 8 || r.height < 8) continue;
+      if (r.bottom < 0 || r.top > (window.innerHeight || 900)) continue;
+      var cy = (r.top + r.bottom) * 0.5;
+      var dist = Math.abs(cy - midY);
+      if (dist < bestDist) { bestDist = dist; best = els[i]; }
+    }
+    return best;
+  }
+
   function handleRemoteCmd(cmd) {
     if (!cmd || !cmd.action) return;
     var act = cmd.action;
@@ -636,31 +668,51 @@ const EXT_CONTENT_JS: &str = r#"(function () {
       var isNext = (act === "next");
       var key = isNext ? "ArrowDown" : "ArrowUp";
       var kc = isNext ? 40 : 38;
-      // 1. Prefer TikTok's own native Feed Up/Down button if present
+      // 1. Prefer visible native TikTok Next/Prev button if rendered
       try {
         var sel = isNext
           ? 'button[data-e2e="arrow-right"], button[aria-label*="Go to next" i], button[aria-label*="next video" i]'
           : 'button[data-e2e="arrow-left"], button[aria-label*="Go to previous" i], button[aria-label*="previous video" i]';
-        var btn = document.querySelector(sel);
+        var btn = findClosestVisible(sel);
         if (btn && !btn.disabled) {
           btn.click();
           return;
         }
       } catch (_) {}
-      // 2. Dispatch keyboard ArrowDown/ArrowUp + Wheel directly in DOM (works 100% off-screen!)
-      var kev = { key: key, code: key, keyCode: kc, which: kc, bubbles: true, cancelable: true };
-      try { window.dispatchEvent(new KeyboardEvent("keydown", kev)); } catch (_) {}
-      try { document.dispatchEvent(new KeyboardEvent("keydown", kev)); } catch (_) {}
-      try { window.dispatchEvent(new WheelEvent("wheel", { deltaY: isNext ? 600 : -600, bubbles: true, cancelable: true })); } catch (_) {}
+      // 2. Directly scroll TikTok's real feed container (works 100% on logged-in 430x806 & hidden off-screen!)
+      var cv = getCenterVideo();
+      var sc = findScrollableContainer(cv ? cv.parentElement : document.body);
+      var beforeTop = sc ? sc.scrollTop : 0;
+      var stepH = (sc && sc.clientHeight > 200) ? sc.clientHeight : (window.innerHeight || 768);
+      if (sc && sc.scrollHeight > sc.clientHeight + 80) {
+        try { sc.scrollBy({ top: isNext ? stepH : -stepH, behavior: "smooth" }); } catch (_) {
+          try { sc.scrollTop += (isNext ? stepH : -stepH); } catch (__) {}
+        }
+      }
+      // 3. Fallback if TikTok uses JS-only virtual scroll (check after 100ms so we never double-skip!)
+      setTimeout(function () {
+        var afterTop = sc ? sc.scrollTop : 0;
+        if (Math.abs(afterTop - beforeTop) < 30) {
+          var kev = { key: key, code: key, keyCode: kc, which: kc, bubbles: true, cancelable: true };
+          try { window.dispatchEvent(new KeyboardEvent("keydown", kev)); } catch (_) {}
+          try { document.dispatchEvent(new KeyboardEvent("keydown", kev)); } catch (_) {}
+          try {
+            var wt = cv ? (cv.parentElement || cv) : window;
+            wt.dispatchEvent(new WheelEvent("wheel", { deltaY: isNext ? 600 : -600, bubbles: true, cancelable: true }));
+          } catch (_) {}
+        }
+      }, 100);
       return;
     }
     if (act === "play_pause") {
       var v = getCenterVideo();
       if (v) {
         if (v.paused) {
+          v.__pchubUserPaused = false;
           v.play().catch(function () {});
           anyPlaying = true;
         } else {
+          v.__pchubUserPaused = true;
           v.pause();
           anyPlaying = false;
         }
@@ -669,8 +721,12 @@ const EXT_CONTENT_JS: &str = r#"(function () {
     }
     if (act === "like") {
       try {
-        var likeBtn = document.querySelector('[data-e2e="like-icon"], [data-e2e="browse-like-icon"], button[aria-label*="Like video" i]');
-        if (likeBtn) { likeBtn.click(); return; }
+        var likeEl = findClosestVisible('[data-e2e="like-icon"], [data-e2e="browse-like-icon"], button[aria-label*="Like" i], button[aria-label*="Thích" i]');
+        if (likeEl) {
+          var clickTarget = (likeEl.closest && likeEl.closest("button")) || likeEl;
+          clickTarget.click();
+          return;
+        }
       } catch (_) {}
       try {
         document.dispatchEvent(new KeyboardEvent("keydown", { key: "l", code: "KeyL", keyCode: 76, which: 76, bubbles: true }));
@@ -684,15 +740,15 @@ const EXT_CONTENT_JS: &str = r#"(function () {
       var y = Math.max(2, Math.min(h - 2, Math.round((cmd.ny != null ? cmd.ny : 0.5) * h)));
       var el = document.elementFromPoint(x, y);
       if (el) {
-        var interactive = el.closest && el.closest("button, a, input, [role='button'], [data-e2e]");
+        var interactive = el.closest && el.closest("button, a, input, [role='button']");
         var isPlayerArea = el.tagName === "VIDEO" || (el.closest && el.closest("[class*='Video'], [class*='Player'], [data-e2e='feed-video']"));
         if (interactive && !isPlayerArea) {
           try { interactive.click(); } catch (_) {}
         } else {
           var v2 = getCenterVideo();
           if (v2) {
-            if (v2.paused) { v2.play().catch(function () {}); anyPlaying = true; }
-            else { v2.pause(); anyPlaying = false; }
+            if (v2.paused) { v2.__pchubUserPaused = false; v2.play().catch(function () {}); anyPlaying = true; }
+            else { v2.__pchubUserPaused = true; v2.pause(); anyPlaying = false; }
           } else {
             try { el.click(); } catch (_) {}
           }
@@ -971,7 +1027,7 @@ impl TikTokStreamer {
                         "--disable-backgrounding-occluded-windows",
                         "--disable-renderer-backgrounding",
                         "--disable-background-timer-throttling",
-                        "--disable-features=CalculateNativeWinOcclusion,BraveP3A,BraveLocalhostAccessPermission",
+                        "--disable-features=CalculateNativeWinOcclusion,UseEcoQoSForBackgroundProcess,BraveP3A,BraveLocalhostAccessPermission",
                         &ext_arg,
                         &user_data_arg,
                     ])

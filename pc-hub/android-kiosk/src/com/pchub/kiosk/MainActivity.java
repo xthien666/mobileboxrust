@@ -1501,8 +1501,8 @@ public class MainActivity extends Activity {
                 int minBuf = AudioTrack.getMinBufferSize(
                     48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
                 );
-                // Smooth ~85ms ring buffer + 42ms prefill -> zero underrun/crackle on Snapdragon 617!
-                int bufSize = Math.max(minBuf * 2, 16384);
+                // Healthy ~170ms ring buffer + 85ms prefill -> absorbs long-run GC/USB jitter with ZERO crackle!
+                int bufSize = Math.max(minBuf * 3, 32768);
                 bufSize = (bufSize + 3) & ~3;
                 byte[] pcm = new byte[4096 + 4];
                 byte[] drainBuf = new byte[4096];
@@ -1536,25 +1536,26 @@ public class MainActivity extends Activity {
                         int carry = 0;
                         boolean started = false;
                         int prefillBytes = 0;
+                        int lastUnderruns = 0;
 
                         int n;
                         while (tiktokStreamRunning && tiktokAudioOn && kvmRunning
                                && (n = is.read(pcm, carry, 4096)) > 0) {
                             streamPos += n;
 
-                            // Instant flush on fast Next/Prev OR live-edge catch-up if TCP backlog > 24KB (~125ms)
+                            // Instant flush on fast Next/Prev OR live-edge catch-up if TCP backlog > 40KB (~210ms)
                             int avail = 0;
                             try { avail = is.available(); } catch (Exception ignored) {}
-                            if (tiktokAudioFlushReq || avail > 24576) {
+                            if (tiktokAudioFlushReq || avail > 40960) {
                                 boolean wasExplicitFlush = tiktokAudioFlushReq;
                                 tiktokAudioFlushReq = false;
-                                if (wasExplicitFlush && started) {
+                                if (started) {
                                     try { track.pause(); track.flush(); } catch (Exception ignored) {}
                                     started = false;
                                     prefillBytes = 0;
                                 }
                                 // Drain queued stale TCP bytes while keeping exact 4-byte stereo alignment!
-                                int keepTarget = wasExplicitFlush ? 0 : 4096;
+                                int keepTarget = wasExplicitFlush ? 0 : 8192;
                                 while (avail > keepTarget && tiktokStreamRunning && tiktokAudioOn) {
                                     int toDrop = Math.min(drainBuf.length, avail - keepTarget);
                                     int d = is.read(drainBuf, 0, toDrop);
@@ -1578,16 +1579,30 @@ public class MainActivity extends Activity {
                                 continue;
                             }
 
+                            // Auto-recover from long-run clock-drift underruns (prevents endless crackling after minutes!)
+                            if (started && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                int u = track.getUnderrunCount();
+                                if (u > lastUnderruns) {
+                                    lastUnderruns = u;
+                                    try { track.pause(); track.flush(); } catch (Exception ignored) {}
+                                    started = false;
+                                    prefillBytes = 0;
+                                }
+                            }
+
                             int total = carry + n;
                             int usable = total & ~3; // Strict multiple of 4 bytes (L16 + R16)
                             if (usable > 0) {
                                 track.write(pcm, 0, usable);
                                 if (!started) {
                                     prefillBytes += usable;
-                                    // Wait for 1 full 42ms frame (8192B) before play() so startup is silky smooth!
-                                    if (prefillBytes >= 8192) {
+                                    // Prefill 85ms (16384B) before play() so long-hidden playback stays silky smooth!
+                                    if (prefillBytes >= 16384) {
                                         track.play();
                                         started = true;
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                            lastUnderruns = track.getUnderrunCount();
+                                        }
                                     }
                                 }
                             }
