@@ -452,10 +452,15 @@ async fn route_tiktok_audio_in(
     State(st): State<AppState>,
 ) -> Response {
     let audio = st.tiktok_audio.clone();
-    ws.on_upgrade(move |socket| handle_tiktok_audio_ws(socket, audio))
+    let tiktok = st.tiktok.clone();
+    ws.on_upgrade(move |socket| handle_tiktok_audio_ws(socket, audio, tiktok))
 }
 
-async fn handle_tiktok_audio_ws(mut socket: WebSocket, audio: TikTokAudioStreamer) {
+async fn handle_tiktok_audio_ws(
+    mut socket: WebSocket,
+    audio: TikTokAudioStreamer,
+    tiktok: TikTokStreamer,
+) {
     let sender_id = audio.register_sender();
     let mut cmd_rx = audio.subscribe_cmd();
     loop {
@@ -471,7 +476,17 @@ async fn handle_tiktok_audio_ws(mut socket: WebSocket, audio: TikTokAudioStreame
                         audio.push_ext_pcm(sender_id, bin.to_vec());
                     }
                     Some(Ok(WsMessage::Text(txt))) => {
-                        audio.set_ext_info(sender_id, txt.to_string());
+                        let s = txt.to_string();
+                        if let Some(act) = s.strip_prefix("__FALLBACK__:") {
+                            // Extension detected DOM did not react (e.g. trusted-only React listener) -> fire trusted Win32 input!
+                            let act_owned = act.to_string();
+                            let tt = tiktok.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _ = tt.send_input(&act_owned, None, None);
+                            });
+                        } else {
+                            audio.set_ext_info(sender_id, s);
+                        }
                     }
                     Some(Ok(WsMessage::Close(_))) | None => break,
                     Some(Err(_)) => break,

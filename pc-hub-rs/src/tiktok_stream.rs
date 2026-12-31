@@ -344,7 +344,7 @@ fn capture_window_jpeg_360x640(hwnd: HWND) -> Option<Vec<u8>> {
 const EXT_MANIFEST_JSON: &str = r#"{
   "manifest_version": 3,
   "name": "PC Hub TikTok Isolated Phone Audio",
-  "version": "1.6",
+  "version": "1.7",
   "permissions": ["declarativeNetRequest", "tabs"],
   "host_permissions": [
     "*://*/*",
@@ -584,6 +584,8 @@ chrome.runtime.onConnect.addListener((port) => {
         const u8 = b64ToBytes(msg.pcm);
         ws.send(u8.buffer);
       } catch (_) {}
+    } else if (msg && msg.fallback) {
+      try { ws.send("__FALLBACK__:" + msg.fallback); } catch (_) {}
     } else if (msg && msg.info) {
       lastInfo = msg.info;
       try { ws.send(msg.info); } catch (_) {}
@@ -611,10 +613,10 @@ const EXT_CONTENT_JS: &str = r#"(function () {
   var keepAliveB64 = null;
   var anyPlaying = false;
   var silentRun = 0;
+  var lastCmd = "none";
 
-  function getCenterVideo() {
+  function getActiveMedia() {
     var vids = document.querySelectorAll("video");
-    if (!vids.length) return null;
     var best = null;
     var bestScore = -1e9;
     var midY = (window.innerHeight || 760) * 0.5;
@@ -622,30 +624,90 @@ const EXT_CONTENT_JS: &str = r#"(function () {
       var v = vids[i];
       var r = v.getBoundingClientRect();
       if (r.width < 60 || r.height < 60) continue;
+      if (r.bottom < 0 || r.top > (window.innerHeight || 900)) continue;
       var cy = (r.top + r.bottom) * 0.5;
       var score = -Math.abs(cy - midY) + (v.paused ? 0 : 120);
       if (score > bestScore) { bestScore = score; best = v; }
     }
-    return best || vids[0];
+    if (best) return best;
+    // Photo slideshows on TikTok have 0 <video> tags and play music via <audio>!
+    var auds = document.querySelectorAll("audio");
+    for (var j = 0; j < auds.length; j++) {
+      if (!auds[j].paused) return auds[j];
+    }
+    if (auds.length > 0) return auds[0];
+    return vids.length > 0 ? vids[0] : null;
   }
 
-  function findScrollableContainer(startEl) {
-    var el = startEl;
+  function findFeedItems() {
+    var sels = [
+      'article[data-e2e="recommend-list-item-container"]',
+      '[data-e2e="recommend-list-item-container"]',
+      '[id^="column-item-video-container-"]',
+      'article'
+    ];
+    for (var s = 0; s < sels.length; s++) {
+      var nodes = document.querySelectorAll(sels[s]);
+      var vis = [];
+      for (var i = 0; i < nodes.length; i++) {
+        var r = nodes[i].getBoundingClientRect();
+        if (r.width >= 150 && r.height >= 250) vis.push(nodes[i]);
+      }
+      if (vis.length >= 2) return vis;
+    }
+    return [];
+  }
+
+  function findCenterItemIndex(items) {
+    if (!items.length) return -1;
+    var bestIdx = 0;
+    var bestDist = 1e9;
+    var midY = (window.innerHeight || 760) * 0.5;
+    for (var i = 0; i < items.length; i++) {
+      var r = items[i].getBoundingClientRect();
+      var cy = (r.top + r.bottom) * 0.5;
+      var d = Math.abs(cy - midY);
+      if (d < bestDist) { bestDist = d; bestIdx = i; }
+    }
+    return bestIdx;
+  }
+
+  function findMainFeedScroller() {
+    var cx = (window.innerWidth || 430) * 0.5;
+    var cy = (window.innerHeight || 760) * 0.5;
+    var el = document.elementFromPoint(cx, cy);
     while (el && el !== document.body && el !== document.documentElement) {
       try {
         var st = getComputedStyle(el);
         if ((st.overflowY === "auto" || st.overflowY === "scroll")
-            && el.scrollHeight > el.clientHeight + 80) {
+            && el.scrollHeight > el.clientHeight + 80
+            && el.clientHeight >= 250) {
           return el;
         }
       } catch (_) {}
       el = el.parentElement;
     }
-    return document.scrollingElement || document.documentElement;
+    // Scan downward for TikTok's inner feed scroll container (works even on photo slideshows!)
+    var cands = document.querySelectorAll("#column-list-container, main, [class*='Feed'], [class*='Column'], [class*='List'], div");
+    var best = null;
+    var bestArea = 0;
+    for (var i = 0; i < cands.length; i++) {
+      var c = cands[i];
+      if (c.scrollHeight <= c.clientHeight + 80 || c.clientHeight < 250) continue;
+      try {
+        var cs = getComputedStyle(c);
+        if (cs.overflowY !== "auto" && cs.overflowY !== "scroll") continue;
+        var r = c.getBoundingClientRect();
+        if (r.width < 180 || r.height < 250) continue;
+        var area = r.width * r.height;
+        if (area > bestArea) { bestArea = area; best = c; }
+      } catch (_) {}
+    }
+    return best || document.scrollingElement || document.documentElement;
   }
 
-  function findClosestVisible(selector) {
-    var els = document.querySelectorAll(selector);
+  function findClosestVisible(selector, root) {
+    var els = (root || document).querySelectorAll(selector);
     if (!els.length) return null;
     var best = null;
     var bestDist = 1e9;
@@ -664,6 +726,7 @@ const EXT_CONTENT_JS: &str = r#"(function () {
   function handleRemoteCmd(cmd) {
     if (!cmd || !cmd.action) return;
     var act = cmd.action;
+    lastCmd = act;
     if (act === "next" || act === "prev") {
       var isNext = (act === "next");
       var key = isNext ? "ArrowDown" : "ArrowUp";
@@ -676,63 +739,123 @@ const EXT_CONTENT_JS: &str = r#"(function () {
         var btn = findClosestVisible(sel);
         if (btn && !btn.disabled) {
           btn.click();
+          lastCmd = act + ":btn";
           return;
         }
       } catch (_) {}
-      // 2. Directly scroll TikTok's real feed container (works 100% on logged-in 430x806 & hidden off-screen!)
-      var cv = getCenterVideo();
-      var sc = findScrollableContainer(cv ? cv.parentElement : document.body);
+
+      // 2. Scroll directly to the adjacent feed <article> (works for videos, photo slideshows, AND LIVE!)
+      var sc = findMainFeedScroller();
       var beforeTop = sc ? sc.scrollTop : 0;
-      var stepH = (sc && sc.clientHeight > 200) ? sc.clientHeight : (window.innerHeight || 768);
-      if (sc && sc.scrollHeight > sc.clientHeight + 80) {
+      var beforeMedia = getActiveMedia();
+      var beforeSrc = beforeMedia ? (beforeMedia.currentSrc || "") : "";
+      var items = findFeedItems();
+      var idx = findCenterItemIndex(items);
+      var targetIdx = idx >= 0 ? (idx + (isNext ? 1 : -1)) : -1;
+      if (targetIdx >= 0 && targetIdx < items.length) {
+        try {
+          items[targetIdx].scrollIntoView({ behavior: "smooth", block: "center" });
+          lastCmd = act + ":art(" + idx + "->" + targetIdx + ")";
+        } catch (_) {}
+      } else if (sc && sc.scrollHeight > sc.clientHeight + 80) {
+        var stepH = sc.clientHeight > 200 ? sc.clientHeight : (window.innerHeight || 768);
         try { sc.scrollBy({ top: isNext ? stepH : -stepH, behavior: "smooth" }); } catch (_) {
           try { sc.scrollTop += (isNext ? stepH : -stepH); } catch (__) {}
         }
+        lastCmd = act + ":sc";
       }
-      // 3. Fallback if TikTok uses JS-only virtual scroll (check after 100ms so we never double-skip!)
+
+      // 3. Fallback after 150ms if scrollTop & media src didn't change -> synthetic key+wheel + trusted Win32 fallback!
       setTimeout(function () {
         var afterTop = sc ? sc.scrollTop : 0;
-        if (Math.abs(afterTop - beforeTop) < 30) {
+        var afterMedia = getActiveMedia();
+        var afterSrc = afterMedia ? (afterMedia.currentSrc || "") : "";
+        if (Math.abs(afterTop - beforeTop) < 30 && afterSrc === beforeSrc) {
+          lastCmd = act + ":key+win32";
           var kev = { key: key, code: key, keyCode: kc, which: kc, bubbles: true, cancelable: true };
-          try { window.dispatchEvent(new KeyboardEvent("keydown", kev)); } catch (_) {}
+          try { if (document.activeElement) document.activeElement.dispatchEvent(new KeyboardEvent("keydown", kev)); } catch (_) {}
           try { document.dispatchEvent(new KeyboardEvent("keydown", kev)); } catch (_) {}
-          try {
-            var wt = cv ? (cv.parentElement || cv) : window;
-            wt.dispatchEvent(new WheelEvent("wheel", { deltaY: isNext ? 600 : -600, bubbles: true, cancelable: true }));
-          } catch (_) {}
+          try { window.dispatchEvent(new KeyboardEvent("keydown", kev)); } catch (_) {}
+          var cx = (window.innerWidth || 430) * 0.5;
+          var cy = (window.innerHeight || 760) * 0.5;
+          var midEl = document.elementFromPoint(cx, cy) || sc || window;
+          try { midEl.dispatchEvent(new WheelEvent("wheel", { deltaY: isNext ? 600 : -600, clientX: cx, clientY: cy, bubbles: true, cancelable: true })); } catch (_) {}
+          try { window.dispatchEvent(new WheelEvent("wheel", { deltaY: isNext ? 600 : -600, bubbles: true, cancelable: true })); } catch (_) {}
+          // Also ask Rust to fire trusted Win32 input if DOM didn't scroll!
+          setTimeout(function () {
+            var t2 = sc ? sc.scrollTop : 0;
+            var m2 = getActiveMedia();
+            var s2 = m2 ? (m2.currentSrc || "") : "";
+            if (Math.abs(t2 - beforeTop) < 30 && s2 === beforeSrc) {
+              var p = ensurePort();
+              if (p) { try { p.postMessage({ fallback: act }); } catch (_) {} }
+            }
+          }, 140);
         }
-      }, 100);
+      }, 150);
       return;
     }
+
     if (act === "play_pause") {
-      var v = getCenterVideo();
-      if (v) {
-        if (v.paused) {
-          v.__pchubUserPaused = false;
-          v.play().catch(function () {});
-          anyPlaying = true;
-        } else {
-          v.__pchubUserPaused = true;
-          v.pause();
-          anyPlaying = false;
+      var m = getActiveMedia();
+      var wasPaused = m ? m.paused : false;
+      var items2 = findFeedItems();
+      var idx2 = findCenterItemIndex(items2);
+      var card = idx2 >= 0 ? items2[idx2] : document;
+      // Try TikTok's own play/pause button first so React UI stays in sync (works on video & photo carousel!)
+      try {
+        var pBtn = findClosestVisible('[data-e2e="video-play"], [data-e2e="play-icon"], button[aria-label*="Pause" i], button[aria-label*="Play" i], button[aria-label*="Tạm dừng" i], button[aria-label*="Phát" i]', card);
+        if (pBtn) {
+          var clickP = (pBtn.closest && pBtn.closest("button")) || pBtn;
+          clickP.click();
+          lastCmd = "pp:btn";
         }
-      }
+      } catch (_) {}
+      // Guarantee media element (<video> OR photo-slideshow <audio>!) actually toggles!
+      setTimeout(function () {
+        var m2 = getActiveMedia() || m;
+        if (!m2) return;
+        if (m2.paused === wasPaused) {
+          if (wasPaused) {
+            m2.__pchubUserPaused = false;
+            m2.play().catch(function () {});
+            anyPlaying = true;
+            lastCmd = "pp:play";
+          } else {
+            m2.__pchubUserPaused = true;
+            m2.pause();
+            anyPlaying = false;
+            lastCmd = "pp:pause";
+          }
+        } else {
+          m2.__pchubUserPaused = m2.paused;
+          anyPlaying = !m2.paused;
+        }
+      }, 70);
       return;
     }
+
     if (act === "like") {
+      var items3 = findFeedItems();
+      var idx3 = findCenterItemIndex(items3);
+      var card3 = idx3 >= 0 ? items3[idx3] : document;
       try {
-        var likeEl = findClosestVisible('[data-e2e="like-icon"], [data-e2e="browse-like-icon"], button[aria-label*="Like" i], button[aria-label*="Thích" i]');
+        var likeEl = findClosestVisible('[data-e2e="like-icon"], [data-e2e="browse-like-icon"], [data-e2e="feed-like-icon"], button[aria-label*="Like" i], button[aria-label*="Thích" i]', card3)
+          || findClosestVisible('[data-e2e="like-icon"], [data-e2e="browse-like-icon"], button[aria-label*="Like" i], button[aria-label*="Thích" i]');
         if (likeEl) {
           var clickTarget = (likeEl.closest && likeEl.closest("button")) || likeEl;
           clickTarget.click();
+          lastCmd = "like:btn";
           return;
         }
       } catch (_) {}
-      try {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "l", code: "KeyL", keyCode: 76, which: 76, bubbles: true }));
-      } catch (_) {}
+      lastCmd = "like:win32";
+      try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "l", code: "KeyL", keyCode: 76, which: 76, bubbles: true })); } catch (_) {}
+      var pl = ensurePort();
+      if (pl) { try { pl.postMessage({ fallback: "like" }); } catch (_) {} }
       return;
     }
+
     if (act === "tap") {
       var w = window.innerWidth || 430;
       var h = window.innerHeight || 768;
@@ -745,13 +868,7 @@ const EXT_CONTENT_JS: &str = r#"(function () {
         if (interactive && !isPlayerArea) {
           try { interactive.click(); } catch (_) {}
         } else {
-          var v2 = getCenterVideo();
-          if (v2) {
-            if (v2.paused) { v2.__pchubUserPaused = false; v2.play().catch(function () {}); anyPlaying = true; }
-            else { v2.__pchubUserPaused = true; v2.pause(); anyPlaying = false; }
-          } else {
-            try { el.click(); } catch (_) {}
-          }
+          handleRemoteCmd({ action: "play_pause" });
         }
       }
     }
@@ -900,8 +1017,8 @@ const EXT_CONTENT_JS: &str = r#"(function () {
     }
     var v = active || (vids.length > 0 ? vids[0] : null);
     var vState = v
-      ? ("v=" + vids.length + " paused=" + v.paused + " muted=" + v.muted + " vol=" + v.volume.toFixed(2) + " co=" + (v.crossOrigin || "null") + " src=" + (v.currentSrc || "").slice(0, 32))
-      : "v=0";
+      ? ("v=" + vids.length + " tag=" + v.tagName + " paused=" + v.paused + " muted=" + v.muted + " vol=" + v.volume.toFixed(2) + " co=" + (v.crossOrigin || "null") + " cmd=" + lastCmd + " src=" + (v.currentSrc || "").slice(0, 32))
+      : ("v=0 cmd=" + lastCmd);
     var info = "hooked=" + hookedCount + " ctx=" + (ctx ? ctx.state : "none") + " pk=" + lastPeak + " sent=" + packetsSent + " " + vState;
     try { p.postMessage({ info: info }); } catch (_) { port = null; }
   }
@@ -1141,12 +1258,12 @@ impl TikTokStreamer {
         unsafe {
             match action {
                 "next" => {
-                    // Send BOTH wheel down and ArrowDown directly to Chromium renderer without stealing PC focus!
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(top_hwnd, &mut rc);
-                    let cx = (rc.right - rc.left) / 2;
-                    let cy = (rc.bottom - rc.top) / 2;
-                    let lp = LPARAM(((cy as isize) << 16) | ((cx as isize) & 0xFFFF));
+                    // WM_MOUSEWHEEL requires SCREEN coordinates (GetWindowRect center!) -> works even off-screen at (-2400, 40)!
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(top_hwnd, &mut wr);
+                    let sx = (wr.left + wr.right) / 2;
+                    let sy = (wr.top + wr.bottom) / 2;
+                    let lp = LPARAM((((sy as i16) as u16 as isize) << 16) | (((sx as i16) as u16 as isize) & 0xFFFF));
                     let wp = WPARAM(((-120i16 as u16) as usize) << 16);
                     let _ = PostMessageW(target, WM_MOUSEWHEEL, wp, lp);
                     let _ = PostMessageW(target, WM_KEYDOWN, WPARAM(0x28), LPARAM(0x01500001));
@@ -1154,11 +1271,11 @@ impl TikTokStreamer {
                     true
                 }
                 "prev" => {
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(top_hwnd, &mut rc);
-                    let cx = (rc.right - rc.left) / 2;
-                    let cy = (rc.bottom - rc.top) / 2;
-                    let lp = LPARAM(((cy as isize) << 16) | ((cx as isize) & 0xFFFF));
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(top_hwnd, &mut wr);
+                    let sx = (wr.left + wr.right) / 2;
+                    let sy = (wr.top + wr.bottom) / 2;
+                    let lp = LPARAM((((sy as i16) as u16 as isize) << 16) | (((sx as i16) as u16 as isize) & 0xFFFF));
                     let wp = WPARAM(((120i16 as u16) as usize) << 16);
                     let _ = PostMessageW(target, WM_MOUSEWHEEL, wp, lp);
                     let _ = PostMessageW(target, WM_KEYDOWN, WPARAM(0x26), LPARAM(0x01480001));
