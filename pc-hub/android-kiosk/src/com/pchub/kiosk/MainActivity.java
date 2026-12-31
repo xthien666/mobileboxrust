@@ -128,6 +128,8 @@ public class MainActivity extends Activity {
     private Button tiktokAudioBtn;
     private volatile boolean tiktokAudioOn = true;
     private Thread tiktokAudioThread;
+    private Thread tiktokAudioOutThread;
+    private volatile int tiktokAudioSessionId = 0;
     private volatile HttpURLConnection activeAudioConn = null;
     private volatile AudioTrack activeAudioTrack = null;
     private volatile boolean tiktokAudioFlushReq = false;
@@ -1404,6 +1406,10 @@ public class MainActivity extends Activity {
         tiktokStreamThread = new Thread(new Runnable() {
             @Override
             public void run() {
+                // Keep JPEG decoder slightly below audio thread so Snapdragon 617 NEVER starves sound!
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Exception ignored) {}
                 String startBody = launchOnPc ? "{\"launch\":true}" : "{\"launch\":false}";
                 if (!postJson("http://127.0.0.1:8765/api/tiktok/start", startBody)) {
                     postJson("http://192.168.0.102:8765/api/tiktok/start", startBody);
@@ -1494,31 +1500,56 @@ public class MainActivity extends Activity {
         tiktokAudioBtn.setBackground(bg);
     }
 
+    // Apply linear soft fade-in or fade-out over Stereo 16-bit LE PCM samples -> ZERO hard clicks/crackles!
+    private static void applySoftFadeStereo16(byte[] buf, int offset, int bytes, boolean fadeIn) {
+        int frames = Math.min(bytes / 4, 128); // up to 2.67ms ramp @ 48kHz
+        if (frames <= 1) return;
+        int startFrame = fadeIn ? 0 : ((bytes / 4) - frames);
+        for (int f = 0; f < frames; f++) {
+            float g = fadeIn ? ((float) f / (float) frames) : ((float) (frames - 1 - f) / (float) frames);
+            int idx = offset + (startFrame + f) * 4;
+            short l = (short) ((buf[idx] & 0xFF) | (buf[idx + 1] << 8));
+            short r = (short) ((buf[idx + 2] & 0xFF) | (buf[idx + 3] << 8));
+            short nl = (short) Math.round(l * g);
+            short nr = (short) Math.round(r * g);
+            buf[idx] = (byte) (nl & 0xFF);
+            buf[idx + 1] = (byte) ((nl >> 8) & 0xFF);
+            buf[idx + 2] = (byte) (nr & 0xFF);
+            buf[idx + 3] = (byte) ((nr >> 8) & 0xFF);
+        }
+    }
+
     @SuppressWarnings("deprecation")
     private void startTikTokAudioLoop() {
         stopTikTokAudioLoop();
         if (!tiktokStreamRunning || !tiktokAudioOn) return;
+        final int mySession = ++tiktokAudioSessionId;
+
+        // Dual-thread Jitter Ring Buffer (64KB = ~341ms @ 48kHz Stereo 16-bit):
+        // - Net reader thread NEVER blocks on AudioTrack.write()
+        // - AudioTrack pump thread (THREAD_PRIORITY_URGENT_AUDIO) NEVER blocks on sockets,
+        //   NEVER calls harsh pause/flush mid-song, and soft-fades every start/stop/underrun!
+        final int RING_CAP = 65536; // power of 2 & multiple of 4
+        final int RING_MASK = RING_CAP - 1;
+        final byte[] ring = new byte[RING_CAP];
+        final int[] ringState = new int[] { 0, 0, 0 }; // [0]=head, [1]=tail, [2]=size (always % 4 == 0!)
+        final boolean[] runFlag = new boolean[] { true };
+        final Object ringLock = new Object();
+
+        // Thread 1: Network Receiver -> pushes strictly 4-byte aligned PCM into ring buffer
         tiktokAudioThread = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
                     android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
                 } catch (Exception ignored) {}
-                int minBuf = AudioTrack.getMinBufferSize(
-                    48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
-                );
-                // Healthy ~170ms ring buffer + 85ms prefill -> absorbs long-run GC/USB jitter with ZERO crackle!
-                int bufSize = Math.max(minBuf * 3, 32768);
-                bufSize = (bufSize + 3) & ~3;
                 byte[] pcm = new byte[4096 + 4];
-                byte[] drainBuf = new byte[4096];
                 boolean useLan = false;
-                while (tiktokStreamRunning && tiktokAudioOn && kvmRunning) {
+                while (tiktokStreamRunning && tiktokAudioOn && kvmRunning && runFlag[0] && tiktokAudioSessionId == mySession) {
                     String urlStr = useLan
                         ? "http://192.168.0.102:8765/api/tiktok/audio"
                         : "http://127.0.0.1:8765/api/tiktok/audio";
                     HttpURLConnection conn = null;
-                    AudioTrack track = null;
                     try {
                         conn = (HttpURLConnection) new URL(urlStr).openConnection();
                         activeAudioConn = conn;
@@ -1527,121 +1558,192 @@ public class MainActivity extends Activity {
                         conn.connect();
                         InputStream is = conn.getInputStream();
 
-                        track = new AudioTrack(
-                            AudioManager.STREAM_MUSIC,
-                            48000,
-                            AudioFormat.CHANNEL_OUT_STEREO,
-                            AudioFormat.ENCODING_PCM_16BIT,
-                            bufSize,
-                            AudioTrack.MODE_STREAM
-                        );
-                        activeAudioTrack = track;
-                        tiktokAudioFlushReq = false;
-
-                        long streamPos = 0L;
                         int carry = 0;
-                        boolean started = false;
-                        int prefillBytes = 0;
-                        int lastUnderruns = 0;
-
                         int n;
-                        while (tiktokStreamRunning && tiktokAudioOn && kvmRunning
+                        while (tiktokStreamRunning && tiktokAudioOn && kvmRunning && runFlag[0] && tiktokAudioSessionId == mySession
                                && (n = is.read(pcm, carry, 4096)) > 0) {
-                            streamPos += n;
-
-                            // Instant flush on fast Next/Prev OR live-edge catch-up if TCP backlog > 40KB (~210ms)
-                            int avail = 0;
-                            try { avail = is.available(); } catch (Exception ignored) {}
-                            if (tiktokAudioFlushReq || avail > 40960) {
-                                boolean wasExplicitFlush = tiktokAudioFlushReq;
-                                tiktokAudioFlushReq = false;
-                                if (started) {
-                                    try { track.pause(); track.flush(); } catch (Exception ignored) {}
-                                    started = false;
-                                    prefillBytes = 0;
-                                }
-                                // Drain queued stale TCP bytes while keeping exact 4-byte stereo alignment!
-                                int keepTarget = wasExplicitFlush ? 0 : 8192;
-                                while (avail > keepTarget && tiktokStreamRunning && tiktokAudioOn) {
-                                    int toDrop = Math.min(drainBuf.length, avail - keepTarget);
-                                    int d = is.read(drainBuf, 0, toDrop);
-                                    if (d <= 0) break;
-                                    streamPos += d;
-                                    try { avail = is.available(); } catch (Exception ignored) { avail = 0; }
-                                }
-                                // Re-align streamPos to exact 4-byte stereo frame boundary (0..3 bytes) -> ZERO crackle!
-                                int remMod = (int) (streamPos & 3L);
-                                if (remMod != 0) {
-                                    int pad = 4 - remMod;
-                                    int got = 0;
-                                    while (got < pad) {
-                                        int d = is.read(drainBuf, 0, pad - got);
-                                        if (d <= 0) break;
-                                        got += d;
-                                        streamPos += d;
-                                    }
-                                }
-                                carry = 0;
-                                continue;
-                            }
-
-                            // Auto-recover from long-run clock-drift underruns (prevents endless crackling after minutes!)
-                            if (started && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                int u = track.getUnderrunCount();
-                                if (u > lastUnderruns) {
-                                    lastUnderruns = u;
-                                    try { track.pause(); track.flush(); } catch (Exception ignored) {}
-                                    started = false;
-                                    prefillBytes = 0;
-                                }
-                            }
-
                             int total = carry + n;
                             int usable = total & ~3; // Strict multiple of 4 bytes (L16 + R16)
                             if (usable > 0) {
-                                track.write(pcm, 0, usable);
-                                if (!started) {
-                                    prefillBytes += usable;
-                                    // Prefill 85ms (16384B) before play() so long-hidden playback stays silky smooth!
-                                    if (prefillBytes >= 16384) {
-                                        track.play();
-                                        started = true;
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                            lastUnderruns = track.getUnderrunCount();
-                                        }
+                                synchronized (ringLock) {
+                                    if (tiktokAudioFlushReq) {
+                                        tiktokAudioFlushReq = false;
+                                        ringState[0] = 0;
+                                        ringState[1] = 0;
+                                        ringState[2] = 0;
                                     }
+                                    // Smooth anti-drift ceiling: if >250ms (48KB) queued, trim oldest down to ~115ms (22KB)
+                                    int sz = ringState[2];
+                                    if (sz + usable > 49152) {
+                                        int target = 22528;
+                                        int drop = Math.min(sz, Math.max(0, (sz + usable) - target));
+                                        drop = drop & ~3;
+                                        ringState[0] = (ringState[0] + drop) & RING_MASK;
+                                        ringState[2] -= drop;
+                                    }
+                                    // Write usable bytes into circular buffer
+                                    int tail = ringState[1];
+                                    int first = Math.min(usable, RING_CAP - tail);
+                                    System.arraycopy(pcm, 0, ring, tail, first);
+                                    if (usable > first) {
+                                        System.arraycopy(pcm, first, ring, 0, usable - first);
+                                    }
+                                    ringState[1] = (tail + usable) & RING_MASK;
+                                    ringState[2] = Math.min(RING_CAP, ringState[2] + usable);
+                                    ringLock.notifyAll();
                                 }
                             }
                             int rem = total - usable;
-                            for (int i = 0; i < rem; i++) {
-                                pcm[i] = pcm[usable + i];
-                            }
+                            for (int i = 0; i < rem; i++) pcm[i] = pcm[usable + i];
                             carry = rem;
                         }
                     } catch (Exception ignored) {
                         useLan = !useLan;
                     } finally {
-                        if (track != null) {
-                            try { track.stop(); } catch (Exception ignored) {}
-                            try { track.release(); } catch (Exception ignored) {}
-                            if (activeAudioTrack == track) activeAudioTrack = null;
-                        }
                         if (conn != null) {
                             try { conn.disconnect(); } catch (Exception ignored) {}
                             if (activeAudioConn == conn) activeAudioConn = null;
                         }
                     }
-                    if (tiktokStreamRunning && tiktokAudioOn) {
-                        try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+                    if (tiktokStreamRunning && tiktokAudioOn && runFlag[0]) {
+                        try { Thread.sleep(350); } catch (InterruptedException ignored) {}
+                    }
+                }
+                synchronized (ringLock) {
+                    runFlag[0] = false;
+                    ringLock.notifyAll();
+                }
+            }
+        }, "PcHubAudioNet");
+        tiktokAudioThread.setDaemon(true);
+        tiktokAudioThread.start();
+
+        // Thread 2: Real-Time AudioTrack Output Pump (URGENT_AUDIO priority, smooth fade-in/out, zero harsh flush!)
+        tiktokAudioOutThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+                } catch (Exception ignored) {}
+                int minBuf = AudioTrack.getMinBufferSize(
+                    48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
+                );
+                int bufSize = Math.max(minBuf * 2, 24576); // ~128ms hardware ring buffer
+                bufSize = (bufSize + 3) & ~3;
+                final int FRAME_BYTES = 3840; // exact 20ms @ 48kHz Stereo 16-bit
+                final int PREFILL_BYTES = 19200; // 100ms rock-solid jitter absorption before start/resume
+                byte[] outChunk = new byte[FRAME_BYTES];
+                byte[] zeroChunk = new byte[FRAME_BYTES];
+
+                AudioTrack track = null;
+                try {
+                    track = new AudioTrack(
+                        AudioManager.STREAM_MUSIC,
+                        48000,
+                        AudioFormat.CHANNEL_OUT_STEREO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufSize,
+                        AudioTrack.MODE_STREAM
+                    );
+                    activeAudioTrack = track;
+                    track.play();
+
+                    boolean playing = false;
+                    boolean needFadeIn = true;
+
+                    while (tiktokStreamRunning && tiktokAudioOn && kvmRunning && runFlag[0] && tiktokAudioSessionId == mySession) {
+                        int got = 0;
+                        synchronized (ringLock) {
+                            if (tiktokAudioFlushReq) {
+                                tiktokAudioFlushReq = false;
+                                ringState[0] = 0;
+                                ringState[1] = 0;
+                                ringState[2] = 0;
+                                playing = false;
+                                needFadeIn = true;
+                            }
+                            if (!playing) {
+                                if (ringState[2] < PREFILL_BYTES) {
+                                    try { ringLock.wait(20); } catch (InterruptedException ignored) {}
+                                }
+                                if (ringState[2] >= PREFILL_BYTES) {
+                                    playing = true;
+                                    needFadeIn = true;
+                                }
+                            }
+                            if (playing && ringState[2] >= FRAME_BYTES) {
+                                int head = ringState[0];
+                                int first = Math.min(FRAME_BYTES, RING_CAP - head);
+                                System.arraycopy(ring, head, outChunk, 0, first);
+                                if (FRAME_BYTES > first) {
+                                    System.arraycopy(ring, 0, outChunk, first, FRAME_BYTES - first);
+                                }
+                                ringState[0] = (head + FRAME_BYTES) & RING_MASK;
+                                ringState[2] -= FRAME_BYTES;
+                                got = FRAME_BYTES;
+                            } else if (playing) {
+                                // Ring buffer ran dry (pause or loading gap) -> wait briefly up to 15ms, else soft-fade out!
+                                try { ringLock.wait(15); } catch (InterruptedException ignored) {}
+                                if (ringState[2] >= FRAME_BYTES) {
+                                    int head = ringState[0];
+                                    int first = Math.min(FRAME_BYTES, RING_CAP - head);
+                                    System.arraycopy(ring, head, outChunk, 0, first);
+                                    if (FRAME_BYTES > first) {
+                                        System.arraycopy(ring, 0, outChunk, first, FRAME_BYTES - first);
+                                    }
+                                    ringState[0] = (head + FRAME_BYTES) & RING_MASK;
+                                    ringState[2] -= FRAME_BYTES;
+                                    got = FRAME_BYTES;
+                                } else {
+                                    // Drain whatever partial 4-byte aligned audio remains with a 2ms fade-out -> ZERO click!
+                                    int rem = ringState[2] & ~3;
+                                    if (rem >= 16) {
+                                        int take = Math.min(rem, FRAME_BYTES);
+                                        int head = ringState[0];
+                                        int first = Math.min(take, RING_CAP - head);
+                                        System.arraycopy(ring, head, outChunk, 0, first);
+                                        if (take > first) {
+                                            System.arraycopy(ring, 0, outChunk, first, take - first);
+                                        }
+                                        ringState[0] = (head + take) & RING_MASK;
+                                        ringState[2] -= take;
+                                        applySoftFadeStereo16(outChunk, 0, take, false);
+                                        for (int z = take; z < FRAME_BYTES; z++) outChunk[z] = 0;
+                                        got = FRAME_BYTES;
+                                    }
+                                    playing = false;
+                                    needFadeIn = true;
+                                }
+                            }
+                        }
+
+                        if (got > 0) {
+                            if (needFadeIn) {
+                                applySoftFadeStereo16(outChunk, 0, got, true);
+                                needFadeIn = false;
+                            }
+                            track.write(outChunk, 0, got);
+                        } else {
+                            // Feed clean silence to keep AudioTrack clock warm without clicking or popping!
+                            track.write(zeroChunk, 0, FRAME_BYTES);
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (track != null) {
+                        try { track.stop(); } catch (Exception ignored) {}
+                        try { track.release(); } catch (Exception ignored) {}
+                        if (activeAudioTrack == track) activeAudioTrack = null;
                     }
                 }
             }
-        }, "PcHubTikTokAudio");
-        tiktokAudioThread.setDaemon(true);
-        tiktokAudioThread.start();
+        }, "PcHubAudioOut");
+        tiktokAudioOutThread.setDaemon(true);
+        tiktokAudioOutThread.start();
     }
 
     private void stopTikTokAudioLoop() {
+        tiktokAudioSessionId++;
         HttpURLConnection ac = activeAudioConn;
         if (ac != null) {
             try { ac.disconnect(); } catch (Exception ignored) {}

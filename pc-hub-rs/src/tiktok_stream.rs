@@ -348,15 +348,19 @@ fn capture_window_jpeg_360x640(hwnd: HWND) -> Option<Vec<u8>> {
 const EXT_MANIFEST_JSON: &str = r#"{
   "manifest_version": 3,
   "name": "PC Hub TikTok Isolated Phone Audio",
-  "version": "1.8",
+  "version": "1.9",
   "permissions": ["declarativeNetRequest", "tabs"],
   "host_permissions": [
     "*://*/*",
     "http://127.0.0.1:8765/*"
   ],
   "background": {
-    "service_worker": "bg_v18.js"
+    "service_worker": "bg_v19.js"
   },
+  "web_accessible_resources": [{
+    "resources": ["worklet.js"],
+    "matches": ["*://*.tiktok.com/*"]
+  }],
   "declarative_net_request": {
     "rule_resources": [{
       "id": "cors_rules",
@@ -380,6 +384,55 @@ const EXT_MANIFEST_JSON: &str = r#"{
     }
   ]
 }"#;
+
+// Dedicated Real-Time AudioWorkletProcessor (runs OFF the TikTok React main thread -> ZERO GC/scroll crackle!)
+const EXT_WORKLET_JS: &str = r#"class PcHubPcmProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.chunkFrames = 1024; // 21.33ms @ 48kHz
+    this.buf = new Int16Array(this.chunkFrames * 2);
+    this.off = 0;
+    this.peak = 0;
+  }
+  process(inputs, outputs) {
+    // Keep outputs strictly silent (0.0) so PC speakers / CS2 headset NEVER hear TikTok!
+    if (outputs && outputs[0]) {
+      for (let ch = 0; ch < outputs[0].length; ch++) {
+        outputs[0][ch].fill(0);
+      }
+    }
+    const inp = inputs && inputs[0];
+    if (!inp || !inp.length) return true;
+    const inL = inp[0];
+    const inR = inp.length > 1 ? inp[1] : inL;
+    const n = inL.length;
+    for (let i = 0; i < n; i++) {
+      let l = inL[i];
+      let r = inR[i];
+      if (l > 1) l = 1; else if (l < -1) l = -1;
+      if (r > 1) r = 1; else if (r < -1) r = -1;
+      const il = (l * 32767) | 0;
+      const ir = (r * 32767) | 0;
+      const al = il < 0 ? -il : il;
+      const ar = ir < 0 ? -ir : ir;
+      if (al > this.peak) this.peak = al;
+      if (ar > this.peak) this.peak = ar;
+      this.buf[this.off++] = il;
+      this.buf[this.off++] = ir;
+      if (this.off >= this.buf.length) {
+        const out = this.buf;
+        const pk = this.peak;
+        this.buf = new Int16Array(this.chunkFrames * 2);
+        this.off = 0;
+        this.peak = 0;
+        this.port.postMessage({ pcm: out.buffer, pk }, [out.buffer]);
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("pchub-pcm-proc", PcHubPcmProcessor);
+"#;
 
 const EXT_CORS_PATCH_JS: &str = r#"(function () {
   "use strict";
@@ -503,7 +556,7 @@ const EXT_RULES_JSON: &str = r#"[
 
 const EXT_BG_JS: &str = r#"let ws = null;
 let connecting = false;
-let lastInfo = "sw18_started";
+let lastInfo = "sw19_started";
 let activePort = null;
 let bgCmds = 0;
 
@@ -585,7 +638,7 @@ chrome.runtime.onConnect.addListener((port) => {
       return;
     }
     if (msg && msg.pcm) {
-      if (ws.bufferedAmount > 32768) return;
+      if (ws.bufferedAmount > 49152) return;
       try {
         const u8 = b64ToBytes(msg.pcm);
         ws.send(u8.buffer);
@@ -593,7 +646,7 @@ chrome.runtime.onConnect.addListener((port) => {
     } else if (msg && msg.fallback) {
       try { ws.send("__FALLBACK__:" + msg.fallback); } catch (_) {}
     } else if (msg && msg.info) {
-      lastInfo = "bg=18/" + bgCmds + " " + msg.info;
+      lastInfo = "bg=19/" + bgCmds + " " + msg.info;
       try { ws.send(lastInfo); } catch (_) {}
     }
   });
@@ -608,8 +661,11 @@ const EXT_CONTENT_JS: &str = r##"(function () {
   window.__pchubAudioBridge = true;
 
   var ctx = null;
-  var proc = null;
+  var sinkNode = null;
   var zeroGain = null;
+  var engineName = "none";
+  var workletLoading = false;
+  var mediaSources = [];
   var port = null;
   var hooked = new WeakSet();
   var hookedCount = 0;
@@ -620,6 +676,7 @@ const EXT_CONTENT_JS: &str = r##"(function () {
   var anyPlaying = false;
   var silentRun = 0;
   var lastCmd = "none";
+  var sidebarHideRuns = 0;
 
   // Inject clean full-bleed dark mode CSS: hides TikTok's bright white left sidebar & bottom gaps so video fills 100%!
   function injectCleanStageCss() {
@@ -652,8 +709,10 @@ const EXT_CONTENT_JS: &str = r##"(function () {
     } catch (_) {}
   }
 
-  // Also dynamically hide any narrow left icon sidebar even if TikTok obfuscates CSS class names!
+  // Dynamically hide any narrow left icon sidebar at startup (capped runs -> zero ongoing layout reflow!)
   function hideWhiteLeftSidebar() {
+    if (sidebarHideRuns >= 6) return;
+    sidebarHideRuns++;
     try {
       var vw = window.innerWidth || 460;
       var vh = window.innerHeight || 640;
@@ -968,6 +1027,31 @@ const EXT_CONTENT_JS: &str = r##"(function () {
     return btoa(parts.join(""));
   }
 
+  function emitPcmChunk(arrayBuf, pk) {
+    var p = ensurePort();
+    if (!p) return;
+    lastPeak = pk;
+    var now = Date.now();
+    if (pk > 2) {
+      silentRun = 0;
+    } else {
+      silentRun++;
+    }
+    if (anyPlaying || pk > 2 || silentRun <= 8) {
+      packetsSent++;
+      lastSendMs = now;
+      try {
+        p.postMessage({ pcm: u8ToB64(new Uint8Array(arrayBuf)) });
+      } catch (_) {
+        port = null;
+      }
+    } else if (now - lastSendMs >= 2500) {
+      lastSendMs = now;
+      if (!keepAliveB64) keepAliveB64 = u8ToB64(new Uint8Array(1024));
+      try { p.postMessage({ pcm: keepAliveB64 }); } catch (_) { port = null; }
+    }
+  }
+
   function ensureAudioGraph() {
     if (ctx) {
       if (ctx.state === "suspended") {
@@ -977,18 +1061,17 @@ const EXT_CONTENT_JS: &str = r##"(function () {
     }
     try {
       var AC = window.AudioContext || window.webkitAudioContext;
-      ctx = new AC({ sampleRate: 48000, latencyHint: "interactive" });
-      // Smooth 2048-frame (42.6ms) Stereo PCM -> zero main-thread startup jitter, snappy flush on Next!
-      // CRITICAL: Connect output to zeroGain (gain = 0.0) -> PC SPEAKERS / CS2 HEADSET STAY 100% SILENT!!
-      proc = ctx.createScriptProcessor(2048, 2, 2);
+      ctx = new AC({ sampleRate: 48000, latencyHint: "playback" });
       zeroGain = ctx.createGain();
       zeroGain.gain.value = 0.0;
-      proc.connect(zeroGain);
       zeroGain.connect(ctx.destination);
 
-      proc.onaudioprocess = function (ev) {
-        var p = ensurePort();
-        if (!p) return;
+      // Start with ScriptProcessorNode immediately so ZERO milliseconds ever leak to PC speakers,
+      // then hot-upgrade seamlessly to real-time off-main-thread AudioWorkletNode!
+      var sp = ctx.createScriptProcessor(2048, 2, 2);
+      sp.connect(zeroGain);
+      sp.onaudioprocess = function (ev) {
+        if (engineName === "worklet") return;
         var inL = ev.inputBuffer.getChannelData(0);
         var inR = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : inL;
         var len = inL.length;
@@ -1008,29 +1091,38 @@ const EXT_CONTENT_JS: &str = r##"(function () {
           buf[i * 2] = il;
           buf[i * 2 + 1] = ir;
         }
-        lastPeak = pk;
-        var now = Date.now();
-        if (pk > 2) {
-          silentRun = 0;
-        } else {
-          silentRun++;
-        }
-        // Stream continuous steady 42.6ms clock ONLY while playing (stops cleanly within ~120ms when paused!)
-        if (anyPlaying || pk > 2 || silentRun <= 3) {
-          packetsSent++;
-          lastSendMs = now;
-          try {
-            var u8 = new Uint8Array(buf.buffer);
-            p.postMessage({ pcm: u8ToB64(u8) });
-          } catch (_) {
-            port = null;
-          }
-        } else if (now - lastSendMs >= 2500) {
-          lastSendMs = now;
-          if (!keepAliveB64) keepAliveB64 = u8ToB64(new Uint8Array(1024));
-          try { p.postMessage({ pcm: keepAliveB64 }); } catch (_) { port = null; }
-        }
+        emitPcmChunk(buf.buffer, pk);
       };
+      sinkNode = sp;
+      engineName = "script";
+
+      // Hot-upgrade to dedicated real-time AudioWorklet thread (immune to TikTok React/GC stutters!)
+      if (ctx.audioWorklet && !workletLoading && chrome && chrome.runtime && chrome.runtime.getURL) {
+        workletLoading = true;
+        ctx.audioWorklet.addModule(chrome.runtime.getURL("worklet.js")).then(function () {
+          try {
+            var wn = new AudioWorkletNode(ctx, "pchub-pcm-proc", {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              outputChannelCount: [2]
+            });
+            wn.port.onmessage = function (ev) {
+              if (ev.data && ev.data.pcm) {
+                emitPcmChunk(ev.data.pcm, ev.data.pk || 0);
+              }
+            };
+            wn.connect(zeroGain);
+            // Re-route all already-hooked media sources cleanly from ScriptProcessor -> AudioWorklet!
+            for (var k = 0; k < mediaSources.length; k++) {
+              try { mediaSources[k].disconnect(sp); } catch (_) {}
+              try { mediaSources[k].connect(wn); } catch (_) {}
+            }
+            try { sp.disconnect(); } catch (_) {}
+            sinkNode = wn;
+            engineName = "worklet";
+          } catch (_) {}
+        }).catch(function () {});
+      }
     } catch (_) {}
   }
 
@@ -1052,12 +1144,13 @@ const EXT_CONTENT_JS: &str = r##"(function () {
 
       var attach = function () {
         ensureAudioGraph();
-        if (ctx && proc && !v.__pchubNode) {
+        if (ctx && sinkNode && !v.__pchubNode) {
           try {
-            // Detach media element from PC default speaker and route ONLY into our zeroGain -> phone bridge!
+            // Detach media element from PC default speaker and route ONLY into our isolated phone bridge!
             var src = ctx.createMediaElementSource(v);
-            src.connect(proc);
+            src.connect(sinkNode);
             v.__pchubNode = src;
+            mediaSources.push(src);
           } catch (_) {}
         }
         keepPlayingUnmuted(v);
@@ -1087,7 +1180,7 @@ const EXT_CONTENT_JS: &str = r##"(function () {
     var vState = v
       ? ("v=" + vids.length + " tag=" + v.tagName + " paused=" + v.paused + " muted=" + v.muted + " vol=" + v.volume.toFixed(2) + " co=" + (v.crossOrigin || "null") + " cmd=" + lastCmd + " src=" + (v.currentSrc || "").slice(0, 32))
       : ("v=0 cmd=" + lastCmd);
-    var info = "hooked=" + hookedCount + " ctx=" + (ctx ? ctx.state : "none") + " pk=" + lastPeak + " sent=" + packetsSent + " " + vState;
+    var info = "eng=" + engineName + " hooked=" + hookedCount + " ctx=" + (ctx ? ctx.state : "none") + " pk=" + lastPeak + " sent=" + packetsSent + " " + vState;
     try { p.postMessage({ info: info }); } catch (_) { port = null; }
   }
 
@@ -1133,11 +1226,13 @@ const EXT_CONTENT_JS: &str = r##"(function () {
 fn ensure_audio_extension(data_dir: &PathBuf) -> PathBuf {
     let ext_dir = data_dir.join("tiktok-audio-ext");
     let _ = std::fs::create_dir_all(&ext_dir);
-    let _ = std::fs::remove_file(ext_dir.join("bg.js")); // remove legacy cached SW filename
+    let _ = std::fs::remove_file(ext_dir.join("bg.js"));
+    let _ = std::fs::remove_file(ext_dir.join("bg_v18.js"));
     let _ = std::fs::write(ext_dir.join("manifest.json"), EXT_MANIFEST_JSON);
     let _ = std::fs::write(ext_dir.join("rules.json"), EXT_RULES_JSON);
     let _ = std::fs::write(ext_dir.join("cors_patch.js"), EXT_CORS_PATCH_JS);
-    let _ = std::fs::write(ext_dir.join("bg_v18.js"), EXT_BG_JS);
+    let _ = std::fs::write(ext_dir.join("worklet.js"), EXT_WORKLET_JS);
+    let _ = std::fs::write(ext_dir.join("bg_v19.js"), EXT_BG_JS);
     let _ = std::fs::write(ext_dir.join("content.js"), EXT_CONTENT_JS);
     ext_dir
 }
