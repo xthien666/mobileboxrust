@@ -596,7 +596,7 @@ chrome.runtime.onConnect.addListener((port) => {
 connectWs();
 "#;
 
-const EXT_CONTENT_JS: &str = r#"(function () {
+const EXT_CONTENT_JS: &str = r##"(function () {
   "use strict";
   if (window.__pchubAudioBridge) return;
   window.__pchubAudioBridge = true;
@@ -1058,7 +1058,7 @@ const EXT_CONTENT_JS: &str = r#"(function () {
   document.addEventListener("click", ensureAudioGraph, true);
   document.addEventListener("keydown", ensureAudioGraph, true);
 })();
-"#;
+"##;
 
 fn ensure_audio_extension(data_dir: &PathBuf) -> PathBuf {
     let ext_dir = data_dir.join("tiktok-audio-ext");
