@@ -654,19 +654,11 @@ impl PhoneBridge {
         if !st.connected || text.is_empty() {
             return false;
         }
-        // Escape spaces as %s and strip shell meta chars for safe `adb shell input text`
-        let mut safe = String::new();
-        for ch in text.chars() {
-            if ch == ' ' {
-                safe.push_str("%s");
-            } else if ch.is_ascii_alphanumeric() || "-_.:/?=&@#+,!()".contains(ch) {
-                safe.push(ch);
-            }
-        }
-        if safe.is_empty() {
+        let Some(safe) = crate::security::sanitize_adb_input_text(text) else {
             return false;
-        }
-        let ok = self.adb_run(&["-s", &st.serial, "shell", "input", "text", &safe]);
+        };
+        let quoted = crate::security::posix_shell_quote(&safe);
+        let ok = self.adb_run(&["-s", &st.serial, "shell", "input", "text", &quoted]);
         self.invalidate_frame_cache();
         ok
     }
@@ -764,9 +756,12 @@ impl PhoneBridge {
             let trimmed = u.trim();
             if !trimmed.is_empty() {
                 let url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                    trimmed.to_string()
+                    match crate::security::validate_http_url(trimmed) {
+                        Some(valid) => valid,
+                        None => return (false, "URL không hợp lệ hoặc chứa ký tự không an toàn.".into()),
+                    }
                 } else {
-                    let encoded = trimmed.replace(' ', "+");
+                    let encoded = crate::security::url_encode_query(trimmed);
                     format!("https://m.youtube.com/results?search_query={}", encoded)
                 };
                 // Prefer locked-in Zone 3 WebView inside PC Hub so it NEVER exits the app!
@@ -774,6 +769,7 @@ impl PhoneBridge {
                     self.invalidate_frame_cache();
                     return (true, format!("Đã mở trong Ô 3 (khóa kín): {}", url));
                 }
+                let quoted_url = crate::security::posix_shell_quote(&url);
                 let ok = self.adb_run(&[
                     "-s",
                     &st.serial,
@@ -783,7 +779,7 @@ impl PhoneBridge {
                     "-a",
                     "android.intent.action.VIEW",
                     "-d",
-                    &url,
+                    &quoted_url,
                 ]);
                 self.invalidate_frame_cache();
                 return (ok, format!("Đã mở trên điện thoại: {}", url));
@@ -929,10 +925,7 @@ impl PhoneBridge {
                 ]);
                 (ok, "Đã quay lại PC Hub Kiosk trên điện thoại.".into())
             }
-            pkg if pkg.contains('.')
-                && pkg
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') =>
+            pkg if crate::security::is_valid_android_package(pkg) =>
             {
                 let ok = self.adb_run(&[
                     "-s",
@@ -1107,9 +1100,11 @@ impl PhoneBridge {
             let mut cmd = String::from("am kill-all");
             let mut count = 0usize;
             for item in &tasks {
-                if !Self::is_protected_package(&item.package) {
+                if !Self::is_protected_package(&item.package)
+                    && crate::security::is_valid_android_package(&item.package)
+                {
                     cmd.push_str("; am force-stop ");
-                    cmd.push_str(&item.package);
+                    cmd.push_str(&crate::security::posix_shell_quote(&item.package));
                     count += 1;
                 }
             }
@@ -1121,13 +1116,11 @@ impl PhoneBridge {
             };
             return (ok, count, msg);
         }
-        if Self::is_protected_package(t)
-            || !t.contains('.')
-            || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
-        {
+        if Self::is_protected_package(t) || !crate::security::is_valid_android_package(t) {
             return (false, 0, "Gói hệ thống được bảo vệ, không tắt.".into());
         }
-        let ok = self.adb_run(&["-s", &st.serial, "shell", "am", "force-stop", t]);
+        let quoted_pkg = crate::security::posix_shell_quote(t);
+        let ok = self.adb_run(&["-s", &st.serial, "shell", "am", "force-stop", &quoted_pkg]);
         let label = Self::friendly_task_label(t);
         (ok, if ok { 1 } else { 0 }, format!("Đã tắt {}!", label))
     }

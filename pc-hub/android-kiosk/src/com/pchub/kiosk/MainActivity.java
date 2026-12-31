@@ -8,21 +8,17 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
-import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.Camera;
-import android.media.AudioFormat;
 import android.media.AudioManager;
-import android.media.AudioTrack;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
@@ -75,7 +71,6 @@ import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -90,10 +85,11 @@ import java.util.Locale;
 
 public class MainActivity extends Activity {
     private static final String HUB_USB = "http://127.0.0.1:8765/?layout=pane";
-    private static final String HUB_LAN = "http://192.168.0.102:8765/?layout=pane";
     private static final String KVM_HOST_USB = "127.0.0.1";
-    private static final String KVM_HOST_LAN = "192.168.0.102";
+    private static final int HUB_PORT = 8765;
     private static final int KVM_PORT = 8766;
+    private static final String PREFS_NAME = "pchub_kiosk_prefs";
+    private static final String PREF_LAN_HOST = "lan_host";
     private static final String DEFAULT_ZONE3_URL = "https://www.google.com";
 
     private LinearLayout splitRoot;
@@ -127,12 +123,7 @@ public class MainActivity extends Activity {
     private volatile HttpURLConnection activeStreamConn = null;
     private Button tiktokAudioBtn;
     private volatile boolean tiktokAudioOn = true;
-    private Thread tiktokAudioThread;
-    private Thread tiktokAudioOutThread;
-    private volatile int tiktokAudioSessionId = 0;
-    private volatile HttpURLConnection activeAudioConn = null;
-    private volatile AudioTrack activeAudioTrack = null;
-    private volatile boolean tiktokAudioFlushReq = false;
+    private final TikTokAudioEngine tiktokAudioEngine = new TikTokAudioEngine();
     private Bitmap tiktokBufA = null;
     private Bitmap tiktokBufB = null;
     private boolean tiktokUseBufA = true;
@@ -172,6 +163,7 @@ public class MainActivity extends Activity {
     private String currentHubUrl = HUB_USB;
     private boolean triedHubLan = false;
     private volatile boolean kvmRunning = true;
+    private volatile Socket activeKvmSocket = null;
     private Thread kvmThread;
     private Thread telemetryThread;
     private volatile int lastKnownBrightness = -1;
@@ -213,21 +205,88 @@ public class MainActivity extends Activity {
     }
 
     private static String jsQuote(String s) {
-        StringBuilder sb = new StringBuilder(s.length() + 4);
-        sb.append('"');
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '\\': sb.append("\\\\"); break;
-                case '"': sb.append("\\\""); break;
-                case '\n': sb.append("\\n"); break;
-                case '\r': sb.append("\\r"); break;
-                case '\t': sb.append("\\t"); break;
-                default: sb.append(c); break;
+        return JSONObject.quote(s == null ? "" : s);
+    }
+
+    private String getConfiguredLanHost() {
+        try {
+            SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            String host = sp.getString(PREF_LAN_HOST, "");
+            return isPrivateLanHost(host) ? host : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private void saveLanHostIfPrivate(String host) {
+        if (!isPrivateLanHost(host)) return;
+        try {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(PREF_LAN_HOST, host)
+                .apply();
+        } catch (Exception ignored) {}
+    }
+
+    private String getLanBaseUrl() {
+        String h = getConfiguredLanHost();
+        return h.isEmpty() ? "" : ("http://" + h + ":" + HUB_PORT);
+    }
+
+    private static boolean isPrivateLanHost(String host) {
+        if (host == null || host.isEmpty()) return false;
+        if (host.startsWith("192.168.") || host.startsWith("10.")) return true;
+        if (host.startsWith("172.")) {
+            String[] p = host.split("\\.");
+            if (p.length == 4) {
+                try {
+                    int b = Integer.parseInt(p[1]);
+                    return b >= 16 && b <= 31;
+                } catch (Exception ignored) {}
             }
         }
-        sb.append('"');
-        return sb.toString();
+        return false;
+    }
+
+    private static boolean isTrustedHubUrl(String urlStr) {
+        if (urlStr == null) return false;
+        try {
+            Uri uri = Uri.parse(urlStr);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) return false;
+            if (host == null) return false;
+            return "127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host) || isPrivateLanHost(host);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isTrustedMediaOrigin(Uri origin) {
+        if (origin == null) return false;
+        String host = origin.getHost();
+        if (host == null) return false;
+        String h = host.toLowerCase(Locale.US);
+        return "127.0.0.1".equals(h)
+            || "localhost".equals(h)
+            || h.equals("youtube.com") || h.endsWith(".youtube.com")
+            || h.equals("messenger.com") || h.endsWith(".messenger.com")
+            || h.equals("facebook.com") || h.endsWith(".facebook.com");
+    }
+
+    private boolean postHubApi(String path, String jsonBody) {
+        if (postJson("http://127.0.0.1:" + HUB_PORT + path, jsonBody)) {
+            return true;
+        }
+        String lanBase = getLanBaseUrl();
+        return !lanBase.isEmpty() && postJson(lanBase + path, jsonBody);
+    }
+
+    private String getHubApi(String path) {
+        String resp = getUrlText("http://127.0.0.1:" + HUB_PORT + path);
+        if (resp != null) return resp;
+        String lanBase = getLanBaseUrl();
+        return lanBase.isEmpty() ? null : getUrlText(lanBase + path);
     }
 
     private final Runnable hubRetryRunnable = new Runnable() {
@@ -623,7 +682,7 @@ public class MainActivity extends Activity {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request != null && request.getUrl() != null) {
-                    if (isBlockedAdRequest(request.getUrl())) {
+                    if (AdBlocker.isBlockedAdRequest(request.getUrl())) {
                         return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", null, new ByteArrayInputStream(new byte[0]));
                     }
                 }
@@ -651,7 +710,7 @@ public class MainActivity extends Activity {
                         urlBar.setText(url.replace("https://", "").replace("http://", ""));
                     }
                     if (url.contains("youtube.com")) {
-                        injectYouTubeAdBlock(view);
+                        AdBlocker.injectYouTubeAdBlock(view);
                     }
                 }
                 applyImmersiveMode();
@@ -669,8 +728,12 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    request.grant(request.getResources());
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && request != null) {
+                    if (isTrustedMediaOrigin(request.getOrigin())) {
+                        request.grant(request.getResources());
+                    } else {
+                        request.deny();
+                    }
                 }
             }
 
@@ -770,13 +833,17 @@ public class MainActivity extends Activity {
         String target = HUB_USB;
         if (intent != null && intent.hasExtra("url")) {
             String extra = intent.getStringExtra("url");
-            if (extra != null && extra.startsWith("http")) {
+            if (isTrustedHubUrl(extra)) {
+                Uri parsed = Uri.parse(extra);
+                if (parsed.getHost() != null && isPrivateLanHost(parsed.getHost())) {
+                    saveLanHostIfPrivate(parsed.getHost());
+                }
                 target = extra.contains("layout=pane") ? extra : (extra + (extra.contains("?") ? "&" : "?") + "layout=pane");
             }
         }
         if (intent != null && intent.hasExtra("zone3_url")) {
             String z3 = intent.getStringExtra("zone3_url");
-            if (z3 != null && z3.startsWith("http")) {
+            if (z3 != null && (z3.startsWith("http://") || z3.startsWith("https://"))) {
                 loadZone3(z3);
             }
         }
@@ -788,10 +855,11 @@ public class MainActivity extends Activity {
 
     private void handleHubLoadFailure() {
         uiHandler.removeCallbacks(hubRetryRunnable);
-        if (!triedHubLan && currentHubUrl.startsWith("http://127.0.0.1")) {
+        String lanBase = getLanBaseUrl();
+        if (!triedHubLan && !lanBase.isEmpty() && currentHubUrl.startsWith("http://127.0.0.1")) {
             triedHubLan = true;
-            currentHubUrl = HUB_LAN;
-            webHub.loadUrl(HUB_LAN);
+            currentHubUrl = lanBase + "/?layout=pane";
+            webHub.loadUrl(currentHubUrl);
             return;
         }
         triedHubLan = false;
@@ -800,7 +868,7 @@ public class MainActivity extends Activity {
             "<html><body style='margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;"
             + "justify-content:center;background:#040612;color:#E2E8F0;font-family:sans-serif;text-align:center;'>"
             + "<div style='font-size:15px;font-weight:700;color:#38BDF8;margin-bottom:6px;'>PC HUB — Đang chờ PC...</div>"
-            + "<div style='font-size:11px;color:#94A3B8;'>USB 127.0.0.1 / LAN 192.168.0.102</div></body></html>";
+            + "<div style='font-size:11px;color:#94A3B8;'>Cắm USB & mở pc-hub.exe (127.0.0.1:8765)</div></body></html>";
         webHub.loadDataWithBaseURL(null, waitHtml, "text/html", "utf-8", null);
         uiHandler.postDelayed(hubRetryRunnable, 3500);
     }
@@ -813,10 +881,12 @@ public class MainActivity extends Activity {
             public void run() {
                 boolean useLan = false;
                 while (kvmRunning) {
-                    String host = useLan ? KVM_HOST_LAN : KVM_HOST_USB;
+                    String lanHost = getConfiguredLanHost();
+                    String host = (useLan && !lanHost.isEmpty()) ? lanHost : KVM_HOST_USB;
                     Socket sock = null;
                     try {
                         sock = new Socket();
+                        activeKvmSocket = sock;
                         sock.connect(new InetSocketAddress(host, KVM_PORT), 2000);
                         sock.setTcpNoDelay(true);
                         BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), "UTF-8"));
@@ -825,16 +895,21 @@ public class MainActivity extends Activity {
                             handleKvmCommand(line);
                         }
                     } catch (Exception ignored) {
-                        useLan = !useLan;
+                        if (!lanHost.isEmpty()) useLan = !useLan;
                     } finally {
                         uiHandler.post(new Runnable() {
-                            @Override public void run() { cursorView.hideCursor(); }
+                            @Override public void run() {
+                                if (cursorView != null) cursorView.hideCursor();
+                            }
                         });
+                        if (activeKvmSocket == sock) activeKvmSocket = null;
                         if (sock != null) {
                             try { sock.close(); } catch (Exception ignored) {}
                         }
                     }
-                    try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                    if (kvmRunning) {
+                        try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                    }
                 }
             }
         }, "PcHubKvmClient");
@@ -1030,7 +1105,7 @@ public class MainActivity extends Activity {
                                 String jsIns =
                                     "(function(t){var el=document.activeElement;"
                                     + "if(!el||el===document.body||el===document.documentElement){"
-                                    + "el=document.querySelector('input[type=\"search\"],input[name=\"search_query\"],input[type=\"text\"],input[type=\"email\"],input[type=\"password\"],input[type=\"tel\"],input[type=\"number\"],input:not([type]),textarea,[contenteditable=\"true\"]');"
+                                    + "el=document.querySelector('input[type=\"search\"],input[name=\"search_query\"],input[type=\"text\"],input[type=\"email\"],input[type=\"tel\"],input[type=\"number\"],input:not([type]),textarea,[contenteditable=\"true\"]');"
                                     + "if(el)el.focus();}"
                                     + "if(!el)return;"
                                     + "if(document.execCommand&&document.execCommand('insertText',false,t))return;"
@@ -1092,7 +1167,7 @@ public class MainActivity extends Activity {
                                     String jsPaste =
                                         "(function(t){var el=document.activeElement;"
                                         + "if(!el||el===document.body||el===document.documentElement){"
-                                        + "el=document.querySelector('input[type=\"search\"],input[name=\"search_query\"],input[type=\"text\"],input[type=\"email\"],input[type=\"password\"],input[type=\"tel\"],input[type=\"number\"],input:not([type]),textarea,[contenteditable=\"true\"]');"
+                                        + "el=document.querySelector('input[type=\"search\"],input[name=\"search_query\"],input[type=\"text\"],input[type=\"email\"],input[type=\"tel\"],input[type=\"number\"],input:not([type]),textarea,[contenteditable=\"true\"]');"
                                         + "if(el)el.focus();}"
                                         + "if(!el)return;"
                                         + "if(document.execCommand&&document.execCommand('insertText',false,t))return;"
@@ -1143,64 +1218,7 @@ public class MainActivity extends Activity {
         return webApp;
     }
 
-    private static final String[] BLOCKED_AD_HOSTS = new String[] {
-        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
-        "pagead2.googlesyndication.com", "tpc.googlesyndication.com", "2mdn.net",
-        "google-analytics.com", "googletagmanager.com", "fundingchoicesmessages.google.com",
-        "ads.tiktok.com", "ads-sg.tiktok.com", "ads-va.tiktok.com", "ads-api.tiktok.com",
-        "business-api.tiktok.com", "analytics.tiktok.com", "analytics-sg.tiktok.com",
-        "p16-ad-sg.ibyteimg.com", "v16-ad.tiktokcdn.com",
-        "adnxs.com", "taboola.com", "outbrain.com", "criteo.com", "criteo.net",
-        "pubmatic.com", "rubiconproject.com", "openx.net", "scorecardresearch.com",
-        "moatads.com", "amazon-adsystem.com", "mgid.com", "popads.net", "propellerads.com",
-        "admicro.vn", "adtima.vn", "ants.vn", "eclick.vn", "sentry.io", "hotjar.com", "clarity.ms"
-    };
-
-    private static boolean isBlockedAdRequest(Uri uri) {
-        if (uri == null) return false;
-        String host = uri.getHost();
-        if (host != null) {
-            String h = host.toLowerCase();
-            // NEVER block login / security / OAuth endpoints!
-            if (h.contains("mssdk") || h.contains("passport") || h.contains("accounts.google.com")) {
-                return false;
-            }
-            for (String blocked : BLOCKED_AD_HOSTS) {
-                if (h.equals(blocked) || h.endsWith("." + blocked)) {
-                    return true;
-                }
-            }
-        }
-        String path = uri.getPath();
-        if (path != null) {
-            String p = path.toLowerCase();
-            if (p.contains("/pagead/") || p.contains("/api/stats/ads") || p.contains("/ptracking") || p.contains("/get_midroll_info")) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private void injectYouTubeAdBlock(WebView view) {
-        if (view == null) return;
-        String js =
-            "(function(){"
-            + "if(!document.getElementById('pchub-yt-ad')){"
-            + "var st=document.createElement('style');st.id='pchub-yt-ad';"
-            + "st.textContent='ytm-promoted-sparkles-web-renderer,ad-slot-renderer,ytm-companion-slot,ytm-in-feed-ad-layout-renderer,ytm-statement-banner-renderer,.ytp-ad-overlay-container,.ytp-ad-message-container{display:none!important;}';"
-            + "if(document.head)document.head.appendChild(st);}"
-            + "if(!window.__pchubYtAdSkip){window.__pchubYtAdSkip=true;"
-            + "setInterval(function(){"
-            + "var skip=document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');"
-            + "if(skip){try{skip.click();}catch(_){}}"
-            + "var pl=document.querySelector('.html5-video-player.ad-showing');"
-            + "if(pl){var v=pl.querySelector('video');if(v&&v.duration&&isFinite(v.duration)&&v.currentTime<v.duration-0.2){v.muted=true;v.currentTime=v.duration-0.1;}}"
-            + "},450);}"
-            + "})();";
-        view.evaluateJavascript(js, null);
-    }
-
-    // ===== OPTION B: ULTRA-LIGHT PC -> PHONE 360x640 TIKTOK STREAM PLAYER (ZERO WEBVIEW OVERHEAD!) =====
+    // ===== OPTION B: ULTRA-LIGHT PC -> PHONE 460x640 TIKTOK STREAM PLAYER (ZERO WEBVIEW OVERHEAD!) =====
     private Button makeStreamRailBtn(String label, int borderColor, int textColor, View.OnClickListener click) {
         Button b = new Button(this);
         b.setText(label);
@@ -1411,16 +1429,15 @@ public class MainActivity extends Activity {
                     android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
                 } catch (Exception ignored) {}
                 String startBody = launchOnPc ? "{\"launch\":true}" : "{\"launch\":false}";
-                if (!postJson("http://127.0.0.1:8765/api/tiktok/start", startBody)) {
-                    postJson("http://192.168.0.102:8765/api/tiktok/start", startBody);
-                }
+                postHubApi("/api/tiktok/start", startBody);
 
                 byte[] frameBuf = new byte[64 * 1024];
                 boolean useLan = false;
                 while (tiktokStreamRunning && kvmRunning) {
-                    String urlStr = useLan
-                        ? "http://192.168.0.102:8765/api/tiktok/raw"
-                        : "http://127.0.0.1:8765/api/tiktok/raw";
+                    String lanBase = getLanBaseUrl();
+                    String urlStr = (useLan && !lanBase.isEmpty())
+                        ? (lanBase + "/api/tiktok/raw")
+                        : ("http://127.0.0.1:" + HUB_PORT + "/api/tiktok/raw");
                     HttpURLConnection conn = null;
                     try {
                         conn = (HttpURLConnection) new URL(urlStr).openConnection();
@@ -1469,7 +1486,7 @@ public class MainActivity extends Activity {
                             }
                         }
                     } catch (Exception ignored) {
-                        useLan = !useLan;
+                        if (!getLanBaseUrl().isEmpty()) useLan = !useLan;
                     } finally {
                         if (conn != null) {
                             try { conn.disconnect(); } catch (Exception ignored) {}
@@ -1500,267 +1517,20 @@ public class MainActivity extends Activity {
         tiktokAudioBtn.setBackground(bg);
     }
 
-    // Apply linear soft fade-in or fade-out over Stereo 16-bit LE PCM samples -> ZERO hard clicks/crackles!
-    private static void applySoftFadeStereo16(byte[] buf, int offset, int bytes, boolean fadeIn) {
-        int frames = Math.min(bytes / 4, 128); // up to 2.67ms ramp @ 48kHz
-        if (frames <= 1) return;
-        int startFrame = fadeIn ? 0 : ((bytes / 4) - frames);
-        for (int f = 0; f < frames; f++) {
-            float g = fadeIn ? ((float) f / (float) frames) : ((float) (frames - 1 - f) / (float) frames);
-            int idx = offset + (startFrame + f) * 4;
-            short l = (short) ((buf[idx] & 0xFF) | (buf[idx + 1] << 8));
-            short r = (short) ((buf[idx + 2] & 0xFF) | (buf[idx + 3] << 8));
-            short nl = (short) Math.round(l * g);
-            short nr = (short) Math.round(r * g);
-            buf[idx] = (byte) (nl & 0xFF);
-            buf[idx + 1] = (byte) ((nl >> 8) & 0xFF);
-            buf[idx + 2] = (byte) (nr & 0xFF);
-            buf[idx + 3] = (byte) ((nr >> 8) & 0xFF);
-        }
-    }
-
-    @SuppressWarnings("deprecation")
     private void startTikTokAudioLoop() {
-        stopTikTokAudioLoop();
         if (!tiktokStreamRunning || !tiktokAudioOn) return;
-        final int mySession = ++tiktokAudioSessionId;
-
-        // Dual-thread Jitter Ring Buffer (64KB = ~341ms @ 48kHz Stereo 16-bit):
-        // - Net reader thread NEVER blocks on AudioTrack.write()
-        // - AudioTrack pump thread (THREAD_PRIORITY_URGENT_AUDIO) NEVER blocks on sockets,
-        //   NEVER calls harsh pause/flush mid-song, and soft-fades every start/stop/underrun!
-        final int RING_CAP = 65536; // power of 2 & multiple of 4
-        final int RING_MASK = RING_CAP - 1;
-        final byte[] ring = new byte[RING_CAP];
-        final int[] ringState = new int[] { 0, 0, 0 }; // [0]=head, [1]=tail, [2]=size (always % 4 == 0!)
-        final boolean[] runFlag = new boolean[] { true };
-        final Object ringLock = new Object();
-
-        // Thread 1: Network Receiver -> pushes strictly 4-byte aligned PCM into ring buffer
-        tiktokAudioThread = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
-                } catch (Exception ignored) {}
-                byte[] pcm = new byte[4096 + 4];
-                boolean useLan = false;
-                while (tiktokStreamRunning && tiktokAudioOn && kvmRunning && runFlag[0] && tiktokAudioSessionId == mySession) {
-                    String urlStr = useLan
-                        ? "http://192.168.0.102:8765/api/tiktok/audio"
-                        : "http://127.0.0.1:8765/api/tiktok/audio";
-                    HttpURLConnection conn = null;
-                    try {
-                        conn = (HttpURLConnection) new URL(urlStr).openConnection();
-                        activeAudioConn = conn;
-                        conn.setConnectTimeout(2500);
-                        conn.setReadTimeout(8000);
-                        conn.connect();
-                        InputStream is = conn.getInputStream();
-
-                        int carry = 0;
-                        int n;
-                        while (tiktokStreamRunning && tiktokAudioOn && kvmRunning && runFlag[0] && tiktokAudioSessionId == mySession
-                               && (n = is.read(pcm, carry, 4096)) > 0) {
-                            int total = carry + n;
-                            int usable = total & ~3; // Strict multiple of 4 bytes (L16 + R16)
-                            if (usable > 0) {
-                                synchronized (ringLock) {
-                                    if (tiktokAudioFlushReq) {
-                                        tiktokAudioFlushReq = false;
-                                        ringState[0] = 0;
-                                        ringState[1] = 0;
-                                        ringState[2] = 0;
-                                    }
-                                    // Smooth anti-drift ceiling: if >250ms (48KB) queued, trim oldest down to ~115ms (22KB)
-                                    int sz = ringState[2];
-                                    if (sz + usable > 49152) {
-                                        int target = 22528;
-                                        int drop = Math.min(sz, Math.max(0, (sz + usable) - target));
-                                        drop = drop & ~3;
-                                        ringState[0] = (ringState[0] + drop) & RING_MASK;
-                                        ringState[2] -= drop;
-                                    }
-                                    // Write usable bytes into circular buffer
-                                    int tail = ringState[1];
-                                    int first = Math.min(usable, RING_CAP - tail);
-                                    System.arraycopy(pcm, 0, ring, tail, first);
-                                    if (usable > first) {
-                                        System.arraycopy(pcm, first, ring, 0, usable - first);
-                                    }
-                                    ringState[1] = (tail + usable) & RING_MASK;
-                                    ringState[2] = Math.min(RING_CAP, ringState[2] + usable);
-                                    ringLock.notifyAll();
-                                }
-                            }
-                            int rem = total - usable;
-                            for (int i = 0; i < rem; i++) pcm[i] = pcm[usable + i];
-                            carry = rem;
-                        }
-                    } catch (Exception ignored) {
-                        useLan = !useLan;
-                    } finally {
-                        if (conn != null) {
-                            try { conn.disconnect(); } catch (Exception ignored) {}
-                            if (activeAudioConn == conn) activeAudioConn = null;
-                        }
-                    }
-                    if (tiktokStreamRunning && tiktokAudioOn && runFlag[0]) {
-                        try { Thread.sleep(350); } catch (InterruptedException ignored) {}
-                    }
-                }
-                synchronized (ringLock) {
-                    runFlag[0] = false;
-                    ringLock.notifyAll();
-                }
-            }
-        }, "PcHubAudioNet");
-        tiktokAudioThread.setDaemon(true);
-        tiktokAudioThread.start();
-
-        // Thread 2: Real-Time AudioTrack Output Pump (URGENT_AUDIO priority, smooth fade-in/out, zero harsh flush!)
-        tiktokAudioOutThread = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
-                } catch (Exception ignored) {}
-                int minBuf = AudioTrack.getMinBufferSize(
-                    48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
-                );
-                int bufSize = Math.max(minBuf * 2, 24576); // ~128ms hardware ring buffer
-                bufSize = (bufSize + 3) & ~3;
-                final int FRAME_BYTES = 3840; // exact 20ms @ 48kHz Stereo 16-bit
-                final int PREFILL_BYTES = 19200; // 100ms rock-solid jitter absorption before start/resume
-                byte[] outChunk = new byte[FRAME_BYTES];
-                byte[] zeroChunk = new byte[FRAME_BYTES];
-
-                AudioTrack track = null;
-                try {
-                    track = new AudioTrack(
-                        AudioManager.STREAM_MUSIC,
-                        48000,
-                        AudioFormat.CHANNEL_OUT_STEREO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        bufSize,
-                        AudioTrack.MODE_STREAM
-                    );
-                    activeAudioTrack = track;
-                    track.play();
-
-                    boolean playing = false;
-                    boolean needFadeIn = true;
-
-                    while (tiktokStreamRunning && tiktokAudioOn && kvmRunning && runFlag[0] && tiktokAudioSessionId == mySession) {
-                        int got = 0;
-                        synchronized (ringLock) {
-                            if (tiktokAudioFlushReq) {
-                                tiktokAudioFlushReq = false;
-                                ringState[0] = 0;
-                                ringState[1] = 0;
-                                ringState[2] = 0;
-                                playing = false;
-                                needFadeIn = true;
-                            }
-                            if (!playing) {
-                                if (ringState[2] < PREFILL_BYTES) {
-                                    try { ringLock.wait(20); } catch (InterruptedException ignored) {}
-                                }
-                                if (ringState[2] >= PREFILL_BYTES) {
-                                    playing = true;
-                                    needFadeIn = true;
-                                }
-                            }
-                            if (playing && ringState[2] >= FRAME_BYTES) {
-                                int head = ringState[0];
-                                int first = Math.min(FRAME_BYTES, RING_CAP - head);
-                                System.arraycopy(ring, head, outChunk, 0, first);
-                                if (FRAME_BYTES > first) {
-                                    System.arraycopy(ring, 0, outChunk, first, FRAME_BYTES - first);
-                                }
-                                ringState[0] = (head + FRAME_BYTES) & RING_MASK;
-                                ringState[2] -= FRAME_BYTES;
-                                got = FRAME_BYTES;
-                            } else if (playing) {
-                                // Ring buffer ran dry (pause or loading gap) -> wait briefly up to 15ms, else soft-fade out!
-                                try { ringLock.wait(15); } catch (InterruptedException ignored) {}
-                                if (ringState[2] >= FRAME_BYTES) {
-                                    int head = ringState[0];
-                                    int first = Math.min(FRAME_BYTES, RING_CAP - head);
-                                    System.arraycopy(ring, head, outChunk, 0, first);
-                                    if (FRAME_BYTES > first) {
-                                        System.arraycopy(ring, 0, outChunk, first, FRAME_BYTES - first);
-                                    }
-                                    ringState[0] = (head + FRAME_BYTES) & RING_MASK;
-                                    ringState[2] -= FRAME_BYTES;
-                                    got = FRAME_BYTES;
-                                } else {
-                                    // Drain whatever partial 4-byte aligned audio remains with a 2ms fade-out -> ZERO click!
-                                    int rem = ringState[2] & ~3;
-                                    if (rem >= 16) {
-                                        int take = Math.min(rem, FRAME_BYTES);
-                                        int head = ringState[0];
-                                        int first = Math.min(take, RING_CAP - head);
-                                        System.arraycopy(ring, head, outChunk, 0, first);
-                                        if (take > first) {
-                                            System.arraycopy(ring, 0, outChunk, first, take - first);
-                                        }
-                                        ringState[0] = (head + take) & RING_MASK;
-                                        ringState[2] -= take;
-                                        applySoftFadeStereo16(outChunk, 0, take, false);
-                                        for (int z = take; z < FRAME_BYTES; z++) outChunk[z] = 0;
-                                        got = FRAME_BYTES;
-                                    }
-                                    playing = false;
-                                    needFadeIn = true;
-                                }
-                            }
-                        }
-
-                        if (got > 0) {
-                            if (needFadeIn) {
-                                applySoftFadeStereo16(outChunk, 0, got, true);
-                                needFadeIn = false;
-                            }
-                            track.write(outChunk, 0, got);
-                        } else {
-                            // Feed clean silence to keep AudioTrack clock warm without clicking or popping!
-                            track.write(zeroChunk, 0, FRAME_BYTES);
-                        }
-                    }
-                } catch (Exception ignored) {
-                } finally {
-                    if (track != null) {
-                        try { track.stop(); } catch (Exception ignored) {}
-                        try { track.release(); } catch (Exception ignored) {}
-                        if (activeAudioTrack == track) activeAudioTrack = null;
-                    }
-                }
-            }
-        }, "PcHubAudioOut");
-        tiktokAudioOutThread.setDaemon(true);
-        tiktokAudioOutThread.start();
+        String primaryUrl = "http://127.0.0.1:" + HUB_PORT + "/api/tiktok/audio";
+        String lanBase = getLanBaseUrl();
+        String fallbackUrl = lanBase.isEmpty() ? null : (lanBase + "/api/tiktok/audio");
+        tiktokAudioEngine.start(primaryUrl, fallbackUrl);
     }
 
     private void stopTikTokAudioLoop() {
-        tiktokAudioSessionId++;
-        HttpURLConnection ac = activeAudioConn;
-        if (ac != null) {
-            try { ac.disconnect(); } catch (Exception ignored) {}
-            activeAudioConn = null;
-        }
-        AudioTrack tr = activeAudioTrack;
-        if (tr != null) {
-            try { tr.pause(); } catch (Exception ignored) {}
-            try { tr.flush(); } catch (Exception ignored) {}
-            try { tr.stop(); } catch (Exception ignored) {}
-            try { tr.release(); } catch (Exception ignored) {}
-            activeAudioTrack = null;
-        }
+        tiktokAudioEngine.stop();
     }
 
     private void stopTikTokPcStream(final boolean closePcWindow) {
-        if (!closePcWindow && !tiktokStreamRunning && activeStreamConn == null && activeAudioTrack == null) {
+        if (!closePcWindow && !tiktokStreamRunning && activeStreamConn == null && !tiktokAudioEngine.isRunning()) {
             return;
         }
         tiktokStreamRunning = false;
@@ -1783,17 +1553,14 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 String body = closePcWindow ? "{\"close_window\":true}" : "{\"close_window\":false}";
-                if (!postJson("http://127.0.0.1:8765/api/tiktok/stop", body)) {
-                    postJson("http://192.168.0.102:8765/api/tiktok/stop", body);
-                }
+                postHubApi("/api/tiktok/stop", body);
             }
         }).start();
     }
 
     private void sendTikTokPcInput(final String action, final Float nx, final Float ny) {
         if ("next".equals(action) || "prev".equals(action)) {
-            // Signal audio thread to cleanly purge old video's queued PCM (thread-safe, zero race!)
-            tiktokAudioFlushReq = true;
+            tiktokAudioEngine.requestFlush();
         }
         new Thread(new Runnable() {
             @Override public void run() {
@@ -1804,10 +1571,7 @@ public class MainActivity extends Activity {
                     sb.append(",\"ny\":").append(String.format(Locale.US, "%.4f", ny));
                 }
                 sb.append("}");
-                String body = sb.toString();
-                if (!postJson("http://127.0.0.1:8765/api/tiktok/input", body)) {
-                    postJson("http://192.168.0.102:8765/api/tiktok/input", body);
-                }
+                postHubApi("/api/tiktok/input", sb.toString());
             }
         }).start();
     }
@@ -1996,10 +1760,7 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) {
                 new Thread(new Runnable() {
                     @Override public void run() {
-                        String body = "{\"key\":\"recent\"}";
-                        if (!postJson("http://127.0.0.1:8765/api/phone/key", body)) {
-                            postJson("http://192.168.0.102:8765/api/phone/key", body);
-                        }
+                        postHubApi("/api/phone/key", "{\"key\":\"recent\"}");
                     }
                 }).start();
             }
@@ -2152,9 +1913,7 @@ public class MainActivity extends Activity {
 
         new Thread(new Runnable() {
             @Override public void run() {
-                String resp = getUrlText("http://127.0.0.1:8765/api/phone/tasks");
-                if (resp == null) resp = getUrlText("http://192.168.0.102:8765/api/phone/tasks");
-                final String finalResp = resp;
+                final String finalResp = getHubApi("/api/phone/tasks");
                 uiHandler.post(new Runnable() {
                     @Override public void run() {
                         if (taskListBox == null) return;
@@ -2203,9 +1962,7 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 String body = "{\"package\":" + jsQuote(pkg) + "}";
-                if (!postJson("http://127.0.0.1:8765/api/phone/kill_task", body)) {
-                    postJson("http://192.168.0.102:8765/api/phone/kill_task", body);
-                }
+                postHubApi("/api/phone/kill_task", body);
                 uiHandler.post(new Runnable() {
                     @Override public void run() {
                         if (taskStatusLine != null) taskStatusLine.setText("✓ Đã tắt " + label + "!");
@@ -2228,10 +1985,7 @@ public class MainActivity extends Activity {
         }
         new Thread(new Runnable() {
             @Override public void run() {
-                String body = "{\"package\":\"__ALL__\"}";
-                if (!postJson("http://127.0.0.1:8765/api/phone/kill_task", body)) {
-                    postJson("http://192.168.0.102:8765/api/phone/kill_task", body);
-                }
+                postHubApi("/api/phone/kill_task", "{\"package\":\"__ALL__\"}");
                 uiHandler.post(new Runnable() {
                     @Override public void run() {
                         if (taskStatusLine != null) taskStatusLine.setText("✓ Đã dọn sạch tất cả tác vụ ngầm!");
@@ -2475,10 +2229,7 @@ public class MainActivity extends Activity {
     private void sendPcActionAsync(final String action) {
         new Thread(new Runnable() {
             @Override public void run() {
-                String body = "{\"action\":" + jsQuote(action) + "}";
-                if (!postJson("http://127.0.0.1:8765/api/pc/action", body)) {
-                    postJson("http://192.168.0.102:8765/api/pc/action", body);
-                }
+                postHubApi("/api/pc/action", "{\"action\":" + jsQuote(action) + "}");
             }
         }).start();
     }
@@ -3006,9 +2757,7 @@ public class MainActivity extends Activity {
         // Real-time 24/7 Anti-Brownout & Thermal Protection Watchdog (prevents degraded-battery shutdown!)
         applyBrownoutShield(voltMv, tempC, cap);
 
-        if (!postJson("http://127.0.0.1:8765/api/phone/report", json)) {
-            postJson("http://192.168.0.102:8765/api/phone/report", json);
-        }
+        postHubApi("/api/phone/report", json);
     }
 
     private void applyBrownoutShield(final int voltMv, final float tempC, final int cap) {
@@ -3079,10 +2828,7 @@ public class MainActivity extends Activity {
                         lastPcClip = text;
                         new Thread(new Runnable() {
                             @Override public void run() {
-                                String body = "{\"text\":" + jsQuote(text) + "}";
-                                if (!postJson("http://127.0.0.1:8765/api/clipboard", body)) {
-                                    postJson("http://192.168.0.102:8765/api/clipboard", body);
-                                }
+                                postHubApi("/api/clipboard", "{\"text\":" + jsQuote(text) + "}");
                             }
                         }).start();
                     } catch (Exception ignored) {}
@@ -3169,7 +2915,16 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         stopTikTokPcStream(false);
+        if (cameraHandler != null) {
+            cameraHandler.removeCallbacksAndMessages(null);
+        }
         releaseActiveCameraSync();
+        if (webHub != null) {
+            try { webHub.onPause(); } catch (Exception ignored) {}
+        }
+        if (webApp != null) {
+            try { webApp.onPause(); } catch (Exception ignored) {}
+        }
         super.onPause();
     }
 
@@ -3177,6 +2932,12 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
+        if (webHub != null) {
+            try { webHub.onResume(); } catch (Exception ignored) {}
+        }
+        if (webApp != null && zone3Page == 0) {
+            try { webApp.onResume(); } catch (Exception ignored) {}
+        }
         if (zone3Page == 1 && !cameraVisible) {
             startTikTokPcStream(false);
         }
@@ -3219,89 +2980,54 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static void destroyWebViewSafe(WebView wv) {
+        if (wv == null) return;
+        try {
+            if (wv.getParent() instanceof ViewGroup) {
+                ((ViewGroup) wv.getParent()).removeView(wv);
+            }
+            wv.stopLoading();
+            wv.loadUrl("about:blank");
+            wv.clearHistory();
+            wv.removeAllViews();
+            wv.destroy();
+        } catch (Exception ignored) {}
+    }
+
     @Override
     protected void onDestroy() {
         kvmRunning = false;
+        Socket ks = activeKvmSocket;
+        if (ks != null) {
+            try { ks.close(); } catch (Exception ignored) {}
+            activeKvmSocket = null;
+        }
         stopTikTokPcStream(false);
+        if (cameraHandler != null) {
+            cameraHandler.removeCallbacksAndMessages(null);
+        }
         releaseActiveCameraSync();
         if (cameraThread != null) {
             try { cameraThread.quitSafely(); } catch (Exception ignored) {}
             cameraThread = null;
             cameraHandler = null;
         }
-        uiHandler.removeCallbacks(hubRetryRunnable);
-        uiHandler.removeCallbacks(hideImeRunnable);
+        uiHandler.removeCallbacksAndMessages(null);
         if (clipMgr != null && clipListener != null) {
             try { clipMgr.removePrimaryClipChangedListener(clipListener); } catch (Exception ignored) {}
         }
+        if (tiktokBufA != null && !tiktokBufA.isRecycled()) {
+            tiktokBufA.recycle();
+            tiktokBufA = null;
+        }
+        if (tiktokBufB != null && !tiktokBufB.isRecycled()) {
+            tiktokBufB.recycle();
+            tiktokBufB = null;
+        }
+        destroyWebViewSafe(webHub);
+        webHub = null;
+        destroyWebViewSafe(webApp);
+        webApp = null;
         super.onDestroy();
-    }
-
-    // ===== 60FPS COSMIC POINTER CURSOR OVERLAY =====
-    private static class CursorOverlayView extends View {
-        float cx = 640f;
-        float cy = 360f;
-        boolean visible = false;
-
-        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path arrowPath = new Path();
-
-        CursorOverlayView(Context ctx) {
-            super(ctx);
-            fillPaint.setColor(Color.WHITE);
-            fillPaint.setStyle(Paint.Style.FILL);
-
-            strokePaint.setColor(Color.parseColor("#040612"));
-            strokePaint.setStyle(Paint.Style.STROKE);
-            strokePaint.setStrokeWidth(2.6f);
-            strokePaint.setStrokeJoin(Paint.Join.ROUND);
-
-            glowPaint.setColor(Color.parseColor("#6638BDF8"));
-            glowPaint.setStyle(Paint.Style.STROKE);
-            glowPaint.setStrokeWidth(6.5f);
-            glowPaint.setStrokeJoin(Paint.Join.ROUND);
-
-            // Crisp pointer arrow (24px tall)
-            arrowPath.moveTo(0f, 0f);
-            arrowPath.lineTo(0f, 26f);
-            arrowPath.lineTo(7f, 20f);
-            arrowPath.lineTo(12f, 30f);
-            arrowPath.lineTo(16f, 28f);
-            arrowPath.lineTo(11f, 18f);
-            arrowPath.lineTo(19f, 18f);
-            arrowPath.close();
-        }
-
-        void setCursor(float x, float y, boolean show) {
-            cx = Math.max(0f, Math.min(getWidth() > 0 ? getWidth() - 1 : 1279f, x));
-            cy = Math.max(0f, Math.min(getHeight() > 0 ? getHeight() - 1 : 719f, y));
-            visible = show;
-            invalidate();
-        }
-
-        void hideCursor() {
-            if (visible) {
-                visible = false;
-                invalidate();
-            }
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            if (!visible) return;
-            canvas.save();
-            canvas.translate(cx, cy);
-            canvas.drawPath(arrowPath, glowPaint);
-            canvas.drawPath(arrowPath, strokePaint);
-            canvas.drawPath(arrowPath, fillPaint);
-            canvas.restore();
-        }
-
-        @Override
-        public boolean onTouchEvent(MotionEvent event) {
-            return false; // Always pass real touches through!
-        }
     }
 }

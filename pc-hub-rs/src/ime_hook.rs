@@ -109,7 +109,8 @@ unsafe fn forward_key_to_phone(kb: &KBDLLHOOKSTRUCT) -> bool {
     let mut buf = [0u16; 8];
     let n = ToUnicode(kb.vkCode, kb.scanCode, Some(&kstate), &mut buf, 0);
     if n > 0 {
-        let s = String::from_utf16_lossy(&buf[..n as usize]);
+        let take = (n as usize).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..take]);
         let clean: String = s.chars().filter(|c| !c.is_control()).collect();
         if !clean.is_empty() {
             kvm_bridge::send_cmd(format!("C {}\n", clean));
@@ -201,7 +202,7 @@ pub fn start_keyboard_hook(kvm_toggle_key: &str) {
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let _hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_kbd_proc), hmod, 0);
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

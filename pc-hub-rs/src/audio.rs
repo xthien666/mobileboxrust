@@ -2,6 +2,7 @@ use serde::Serialize;
 use std::ffi::c_void;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -94,11 +95,11 @@ unsafe fn set_default_audio_endpoint(device_id: &str) -> bool {
     let pcw = PCWSTR(wide.as_ptr());
     let cfg = raw as *mut IPolicyConfigRaw;
     let vtbl = &*(*cfg).vtbl;
-    let _ = (vtbl.set_default_endpoint)(raw, pcw, eConsole.0 as u32);
-    let _ = (vtbl.set_default_endpoint)(raw, pcw, eMultimedia.0 as u32);
-    let _ = (vtbl.set_default_endpoint)(raw, pcw, eCommunications.0 as u32);
+    let r1 = (vtbl.set_default_endpoint)(raw, pcw, eConsole.0 as u32);
+    let r2 = (vtbl.set_default_endpoint)(raw, pcw, eMultimedia.0 as u32);
+    let r3 = (vtbl.set_default_endpoint)(raw, pcw, eCommunications.0 as u32);
     let _ = (vtbl.release)(raw);
-    true
+    r1.is_ok() && r2.is_ok() && r3.is_ok()
 }
 
 unsafe fn pwstr_to_string_and_free(p: PWSTR) -> String {
@@ -171,50 +172,58 @@ impl AudioController {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<AudioCmd>();
         thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let en: Option<IMMDeviceEnumerator> =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+            let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            {
+                // Drop `en` strictly BEFORE CoUninitialize() so COM Release runs on an initialized apartment!
+                let en: Option<IMMDeviceEnumerator> = if com_ok {
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()
+                } else {
+                    None
+                };
 
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    AudioCmd::GetStatus(reply) => {
-                        let st = en.as_ref().map(|e| read_audio_state(e)).unwrap_or_default();
-                        let _ = reply.send(st);
-                    }
-                    AudioCmd::SetVolume(pct, reply) => {
-                        if let Some(ref e) = en {
-                            if let Some(ev) = get_default_endpoint_volume(e) {
-                                let clamped = pct.min(100);
-                                let _ = ev.SetMasterVolumeLevelScalar(
-                                    clamped as f32 / 100.0,
-                                    std::ptr::null(),
-                                );
-                                if clamped > 0 {
-                                    let _ = ev.SetMute(false, std::ptr::null());
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        AudioCmd::GetStatus(reply) => {
+                            let st = en.as_ref().map(|e| read_audio_state(e)).unwrap_or_default();
+                            let _ = reply.send(st);
+                        }
+                        AudioCmd::SetVolume(pct, reply) => {
+                            if let Some(ref e) = en {
+                                if let Some(ev) = get_default_endpoint_volume(e) {
+                                    let clamped = pct.min(100);
+                                    let _ = ev.SetMasterVolumeLevelScalar(
+                                        clamped as f32 / 100.0,
+                                        std::ptr::null(),
+                                    );
+                                    if clamped > 0 {
+                                        let _ = ev.SetMute(false, std::ptr::null());
+                                    }
                                 }
                             }
+                            let st = en.as_ref().map(|e| read_audio_state(e)).unwrap_or_default();
+                            let _ = reply.send(st);
                         }
-                        let st = en.as_ref().map(|e| read_audio_state(e)).unwrap_or_default();
-                        let _ = reply.send(st);
-                    }
-                    AudioCmd::ToggleMute(reply) => {
-                        if let Some(ref e) = en {
-                            if let Some(ev) = get_default_endpoint_volume(e) {
-                                let cur = ev.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-                                let _ = ev.SetMute(!cur, std::ptr::null());
+                        AudioCmd::ToggleMute(reply) => {
+                            if let Some(ref e) = en {
+                                if let Some(ev) = get_default_endpoint_volume(e) {
+                                    let cur = ev.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                                    let _ = ev.SetMute(!cur, std::ptr::null());
+                                }
                             }
+                            let st = en.as_ref().map(|e| read_audio_state(e)).unwrap_or_default();
+                            let _ = reply.send(st);
                         }
-                        let st = en.as_ref().map(|e| read_audio_state(e)).unwrap_or_default();
-                        let _ = reply.send(st);
-                    }
-                    AudioCmd::SwitchDevice(id, reply) => {
-                        let _ = set_default_audio_endpoint(&id);
-                        let st = en.as_ref().map(|e| read_audio_state(e)).unwrap_or_default();
-                        let _ = reply.send(st);
+                        AudioCmd::SwitchDevice(id, reply) => {
+                            let _ = set_default_audio_endpoint(&id);
+                            let st = en.as_ref().map(|e| read_audio_state(e)).unwrap_or_default();
+                            let _ = reply.send(st);
+                        }
                     }
                 }
             }
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
         });
         Self { tx }
     }
@@ -222,7 +231,7 @@ impl AudioController {
     pub fn get_status(&self) -> AudioState {
         let (rtx, rrx) = mpsc::channel();
         if self.tx.send(AudioCmd::GetStatus(rtx)).is_ok() {
-            rrx.recv().unwrap_or_default()
+            rrx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
         } else {
             AudioState::default()
         }
@@ -231,7 +240,7 @@ impl AudioController {
     pub fn set_volume(&self, pct: u8) -> AudioState {
         let (rtx, rrx) = mpsc::channel();
         if self.tx.send(AudioCmd::SetVolume(pct, rtx)).is_ok() {
-            rrx.recv().unwrap_or_default()
+            rrx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
         } else {
             AudioState::default()
         }
@@ -240,7 +249,7 @@ impl AudioController {
     pub fn toggle_mute(&self) -> AudioState {
         let (rtx, rrx) = mpsc::channel();
         if self.tx.send(AudioCmd::ToggleMute(rtx)).is_ok() {
-            rrx.recv().unwrap_or_default()
+            rrx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
         } else {
             AudioState::default()
         }
@@ -249,7 +258,7 @@ impl AudioController {
     pub fn switch_device(&self, id: String) -> AudioState {
         let (rtx, rrx) = mpsc::channel();
         if self.tx.send(AudioCmd::SwitchDevice(id, rtx)).is_ok() {
-            rrx.recv().unwrap_or_default()
+            rrx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
         } else {
             AudioState::default()
         }

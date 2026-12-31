@@ -49,6 +49,9 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+const MAX_PCM_FRAME_BYTES: usize = 64 * 1024;
+const MAX_EXT_INFO_LEN: usize = 512;
+
 impl TikTokAudioStreamer {
     pub fn new(_tiktok: TikTokStreamer) -> Self {
         // 16-slot broadcast buffer (~340ms at 21.3ms AudioWorklet chunks): absorbs OS jitter with zero drops!
@@ -124,14 +127,19 @@ impl TikTokAudioStreamer {
         if !self.is_active_sender(sender_id) {
             return;
         }
+        let clean: String = info
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_EXT_INFO_LEN)
+            .collect();
         if let Ok(mut d) = self.diag.lock() {
-            d.info = info;
+            d.info = clean;
         }
     }
 
     /// Receives isolated 48kHz 16-bit Stereo PCM ONLY from the active single-tab sender!
     pub fn push_ext_pcm(&self, sender_id: u64, data: Vec<u8>) {
-        if !self.is_active_sender(sender_id) {
+        if !self.is_active_sender(sender_id) || data.len() > MAX_PCM_FRAME_BYTES {
             return;
         }
         // Guarantee strict 4-byte Stereo 16-bit PCM frame alignment!

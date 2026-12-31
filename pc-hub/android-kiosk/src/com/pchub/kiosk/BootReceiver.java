@@ -16,7 +16,9 @@ public class BootReceiver extends BroadcastReceiver {
                 Intent launch = new Intent(context, MainActivity.class);
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                 context.startActivity(launch);
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                android.util.Log.w("PcHubBoot", "Failed to auto-launch MainActivity on boot", e);
+            }
         }
     }
 }

@@ -1,27 +1,29 @@
 use crate::{kvm_bridge, phone::PhoneBridge};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
+use std::time::Duration;
+use tokio::sync::Notify;
 use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
-    RegisterPowerSettingNotification, POWERBROADCAST_SETTING,
+    RegisterPowerSettingNotification, UnregisterPowerSettingNotification, POWERBROADCAST_SETTING,
 };
 use windows::Win32::System::RemoteDesktop::{
-    WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, REGISTER_NOTIFICATION_FLAGS, SW_SHOWNORMAL,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION,
+    AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, REGISTER_NOTIFICATION_FLAGS,
+    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION,
     WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_WTSSESSION_CHANGE,
     WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
@@ -40,6 +42,7 @@ const ID_TRAY_QUIT: usize = 1006;
 static AUTO_SLEEP_PHONE: AtomicBool = AtomicBool::new(true);
 static PHONE_HANDLE: OnceLock<PhoneBridge> = OnceLock::new();
 static HUB_PORT: OnceLock<u16> = OnceLock::new();
+static SHUTDOWN_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
 
 pub fn set_auto_sleep(enabled: bool) {
     AUTO_SLEEP_PHONE.store(enabled, Ordering::Relaxed);
@@ -142,7 +145,11 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         MF_STRING | MF_UNCHECKED
     };
 
-    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, w!("Mở PC Hub (127.0.0.1:8765)"));
+    let port = HUB_PORT.get().copied().unwrap_or(8765);
+    let open_lbl: Vec<u16> = format!("Mở PC Hub (127.0.0.1:{})\0", port)
+        .encode_utf16()
+        .collect();
+    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, PCWSTR(open_lbl.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, kvm_flag, ID_TRAY_KVM, w!("Điều khiển điện thoại (phím F9)"));
     let _ = AppendMenuW(
@@ -213,7 +220,14 @@ unsafe extern "system" fn tray_wnd_proc(
                     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                     let _ = DestroyWindow(hwnd);
                     PostQuitMessage(0);
-                    std::process::exit(0);
+                    if let Some(n) = SHUTDOWN_NOTIFY.get() {
+                        n.notify_one();
+                    }
+                    // Safety fallback exit after Axum graceful shutdown finishes (or if background hooks keep running)
+                    thread::spawn(|| {
+                        thread::sleep(Duration::from_millis(600));
+                        std::process::exit(0);
+                    });
                 }
                 _ => {}
             }
@@ -237,7 +251,7 @@ unsafe extern "system" fn tray_wnd_proc(
             } else if ev == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
                 let pbs = &*(lparam.0 as *const POWERBROADCAST_SETTING);
                 if pbs.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && pbs.DataLength >= 4 {
-                    let state = *(pbs.Data.as_ptr() as *const u32);
+                    let state = std::ptr::read_unaligned(pbs.Data.as_ptr() as *const u32);
                     if state == 0 {
                         // PC monitor turned off -> dim phone cleanly!
                         on_pc_inactive();
@@ -250,11 +264,17 @@ unsafe extern "system" fn tray_wnd_proc(
             return LRESULT(1);
         }
         WM_QUERYENDSESSION => {
-            // Windows is shutting down or restarting -> put SM-G5700 display to deep sleep cleanly!
+            // Windows is shutting down or restarting -> put SM-G5700 display to deep sleep cleanly (bounded wait)!
             if AUTO_SLEEP_PHONE.load(Ordering::Relaxed) {
                 kvm_bridge::exit_phone();
                 if let Some(ph) = PHONE_HANDLE.get() {
-                    ph.sleep_screen_for_shutdown();
+                    let ph = ph.clone();
+                    let (tx, rx) = mpsc::channel::<()>();
+                    thread::spawn(move || {
+                        ph.sleep_screen_for_shutdown();
+                        let _ = tx.send(());
+                    });
+                    let _ = rx.recv_timeout(Duration::from_millis(800));
                 }
             }
             return LRESULT(1);
@@ -262,7 +282,8 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_ENDSESSION => {
             if wparam.0 != 0 && AUTO_SLEEP_PHONE.load(Ordering::Relaxed) {
                 if let Some(ph) = PHONE_HANDLE.get() {
-                    ph.sleep_screen_for_shutdown();
+                    let ph = ph.clone();
+                    thread::spawn(move || ph.sleep_screen_for_shutdown());
                 }
             }
             return LRESULT(0);
@@ -276,9 +297,10 @@ unsafe extern "system" fn tray_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-pub fn start(port: u16, phone: PhoneBridge, auto_sleep: bool) {
+pub fn start(port: u16, phone: PhoneBridge, auto_sleep: bool, shutdown_notify: Arc<Notify>) {
     let _ = HUB_PORT.set(port);
     let _ = PHONE_HANDLE.set(phone);
+    let _ = SHUTDOWN_NOTIFY.set(shutdown_notify);
     AUTO_SLEEP_PHONE.store(auto_sleep, Ordering::Relaxed);
 
     thread::spawn(move || unsafe {
@@ -311,19 +333,20 @@ pub fn start(port: u16, phone: PhoneBridge, auto_sleep: bool) {
 
         // Register for Windows Lock/Unlock + Monitor Display Off/On power events
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
-        let _ = RegisterPowerSettingNotification(
+        let hpower = RegisterPowerSettingNotification(
             windows::Win32::Foundation::HANDLE(hwnd.0),
             &GUID_CONSOLE_DISPLAY_STATE,
             REGISTER_NOTIFICATION_FLAGS(0),
         );
 
+        let hicon = build_cosmic_icon();
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: WM_TRAY_ICON,
-            hIcon: build_cosmic_icon(),
+            hIcon: hicon,
             ..Default::default()
         };
         let tip: Vec<u16> = "PC Hub v4 (Rust) — Bấm F9 điều khiển SM-G5700\0"
@@ -334,9 +357,18 @@ pub fn start(port: u16, phone: PhoneBridge, auto_sleep: bool) {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        if !hicon.0.is_null() {
+            let _ = DestroyIcon(hicon);
+        }
+        let _ = WTSUnRegisterSessionNotification(hwnd);
+        if let Ok(hp) = hpower {
+            let _ = UnregisterPowerSettingNotification(hp);
         }
     });
 }

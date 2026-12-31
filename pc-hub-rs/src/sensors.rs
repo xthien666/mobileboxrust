@@ -1,5 +1,4 @@
 use serde::Serialize;
-use std::ffi::CStr;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -9,10 +8,75 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Memory::{
-    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ,
+    MEMORY_BASIC_INFORMATION,
 };
+
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init_mta() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self(ok)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+unsafe fn mapped_region_size(ptr: *const core::ffi::c_void) -> usize {
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let queried = VirtualQuery(
+        Some(ptr),
+        &mut mbi,
+        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    if queried == 0 {
+        0
+    } else {
+        mbi.RegionSize
+    }
+}
+
+unsafe fn read_volatile_u32(base: *const u8, region_size: usize, off: usize) -> Option<u32> {
+    if off.checked_add(4)? > region_size {
+        return None;
+    }
+    let mut bytes = [0u8; 4];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = std::ptr::read_volatile(base.add(off + i));
+    }
+    Some(u32::from_le_bytes(bytes))
+}
+
+unsafe fn read_volatile_f32(base: *const u8, region_size: usize, off: usize) -> Option<f32> {
+    read_volatile_u32(base, region_size, off).map(f32::from_bits)
+}
+
+unsafe fn read_bounded_cstr(base: *const u8, region_size: usize, off: usize, max_len: usize) -> String {
+    let Some(avail) = region_size.checked_sub(off) else {
+        return String::new();
+    };
+    let cap = avail.min(max_len);
+    let mut buf = Vec::with_capacity(cap.min(64));
+    for i in 0..cap {
+        let b = std::ptr::read_volatile(base.add(off + i));
+        if b == 0 {
+            break;
+        }
+        buf.push(b);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct MediaNowPlaying {
@@ -123,9 +187,7 @@ fn pick_media_session(
 /// Directly controls Windows SMTC media session (Brave, Chrome, Spotify, Edge, VLC).
 /// Returns true if SMTC handled the command cleanly.
 pub fn control_media(action: &str) -> bool {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = ComGuard::init_mta();
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
         return false;
     };
@@ -219,32 +281,42 @@ fn read_rtss_fps() -> (Option<u32>, String) {
         }
 
         let base = view.Value as *const u8;
+        let region_size = mapped_region_size(view.Value);
         let mut best_fps: Option<u32> = None;
         let mut best_app = String::new();
 
         // RTSS_SHARED_MEMORY header:
         // 0: dwSignature ('RTSS' = 0x52545353), 4: dwVersion, 8: dwAppEntrySize,
         // 12: dwAppArrOffset, 16: dwAppArrSize
-        let sig = *(base as *const u32);
+        let sig = read_volatile_u32(base, region_size, 0).unwrap_or(0);
         if sig == 0x5254_5353 {
-            let entry_size = *(base.add(8) as *const u32) as usize;
-            let arr_offset = *(base.add(12) as *const u32) as usize;
-            let arr_count = (*(base.add(16) as *const u32) as usize).min(256);
+            let entry_size = read_volatile_u32(base, region_size, 8).unwrap_or(0) as usize;
+            let arr_offset = read_volatile_u32(base, region_size, 12).unwrap_or(0) as usize;
+            let arr_count = (read_volatile_u32(base, region_size, 16).unwrap_or(0) as usize).min(256);
 
             if entry_size >= 312 && arr_offset >= 32 {
                 let mut newest_ts: u32 = 0;
                 for i in 0..arr_count {
-                    let entry = base.add(arr_offset + i * entry_size);
-                    let pid = *(entry as *const u32);
+                    let Some(entry_off) = i
+                        .checked_mul(entry_size)
+                        .and_then(|o| arr_offset.checked_add(o))
+                    else {
+                        break;
+                    };
+                    if entry_off.checked_add(312).map(|end| end > region_size).unwrap_or(true) {
+                        break;
+                    }
+                    let pid = read_volatile_u32(base, region_size, entry_off).unwrap_or(0);
                     if pid == 0 {
                         continue;
                     }
                     // szName[260] at offset 4, dwFlags at 264, dwTime0 at 268, dwTime1 at 272,
                     // dwFrames at 276, dwFrameTime at 280
-                    let t0 = *(entry.add(268) as *const u32);
-                    let t1 = *(entry.add(272) as *const u32);
-                    let frames = *(entry.add(276) as *const u32);
-                    let frame_time_us = *(entry.add(280) as *const u32);
+                    let t0 = read_volatile_u32(base, region_size, entry_off + 268).unwrap_or(0);
+                    let t1 = read_volatile_u32(base, region_size, entry_off + 272).unwrap_or(0);
+                    let frames = read_volatile_u32(base, region_size, entry_off + 276).unwrap_or(0);
+                    let frame_time_us =
+                        read_volatile_u32(base, region_size, entry_off + 280).unwrap_or(0);
 
                     let fps_val = if frame_time_us > 100 && frame_time_us < 2_000_000 {
                         Some((1_000_000u32 + frame_time_us / 2) / frame_time_us)
@@ -263,15 +335,13 @@ fn read_rtss_fps() -> (Option<u32>, String) {
                         if f > 0 && f < 2000 && t1 >= newest_ts {
                             newest_ts = t1;
                             best_fps = Some(f);
-                            let name_ptr = entry.add(4) as *const i8;
-                            if let Ok(s) = CStr::from_ptr(name_ptr).to_str() {
-                                best_app = s
-                                    .rsplit(['\\', '/'])
-                                    .next()
-                                    .unwrap_or("")
-                                    .trim_end_matches(".exe")
-                                    .to_string();
-                            }
+                            let s = read_bounded_cstr(base, region_size, entry_off + 4, 260);
+                            best_app = s
+                                .rsplit(['\\', '/'])
+                                .next()
+                                .unwrap_or("")
+                                .trim_end_matches(".exe")
+                                .to_string();
                         }
                     }
                 }
@@ -297,29 +367,35 @@ fn read_afterburner_temps() -> (Option<f32>, Option<f32>) {
         }
 
         let base = view.Value as *const u8;
+        let region_size = mapped_region_size(view.Value);
         let mut cpu_t: Option<f32> = None;
         let mut gpu_t: Option<f32> = None;
 
         // MAHM_SHARED_MEMORY_HEADER:
         // 0: dwSignature ('MAHM' = 0x4D41484D), 4: dwVersion, 8: dwHeaderSize,
         // 12: dwNumEntries, 16: dwEntrySize
-        let sig = *(base as *const u32);
+        let sig = read_volatile_u32(base, region_size, 0).unwrap_or(0);
         if sig == 0x4D41_484D {
-            let header_size = *(base.add(8) as *const u32) as usize;
-            let num_entries = (*(base.add(12) as *const u32) as usize).min(256);
-            let entry_size = *(base.add(16) as *const u32) as usize;
+            let header_size = read_volatile_u32(base, region_size, 8).unwrap_or(0) as usize;
+            let num_entries =
+                (read_volatile_u32(base, region_size, 12).unwrap_or(0) as usize).min(256);
+            let entry_size = read_volatile_u32(base, region_size, 16).unwrap_or(0) as usize;
 
-            // MAHM_SHARED_MEMORY_ENTRY: szSrcName[260] at 0, szSrcUnits[260] at 260,
-            // szLocalizedSrcName[260] at 520, szLocalizedSrcUnits[260] at 780,
-            // szRecommendedFormat[260] at 1040, float data at 1300
+            // MAHM_SHARED_MEMORY_ENTRY: szSrcName[260] at 0, float data at 1300
             if header_size >= 24 && entry_size >= 1304 {
                 for i in 0..num_entries {
-                    let entry = base.add(header_size + i * entry_size);
-                    let src_name = CStr::from_ptr(entry as *const i8)
-                        .to_str()
-                        .unwrap_or("")
-                        .to_lowercase();
-                    let val = *(entry.add(1300) as *const f32);
+                    let Some(entry_off) = i
+                        .checked_mul(entry_size)
+                        .and_then(|o| header_size.checked_add(o))
+                    else {
+                        break;
+                    };
+                    if entry_off.checked_add(1304).map(|end| end > region_size).unwrap_or(true) {
+                        break;
+                    }
+                    let src_name =
+                        read_bounded_cstr(base, region_size, entry_off, 260).to_lowercase();
+                    let val = read_volatile_f32(base, region_size, entry_off + 1300).unwrap_or(0.0);
                     if !val.is_finite() || val <= 5.0 || val > 130.0 {
                         continue;
                     }

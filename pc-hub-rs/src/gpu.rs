@@ -22,8 +22,9 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 fn read_reg_gpu_meta() -> (String, u64) {
-    let base = r"SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-    for idx in 0..8 {
+    let base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let mut best: Option<(String, u64)> = None;
+    for idx in 0..12 {
         let sub = format!("{}\\{:04}", base, idx);
         let sub_w = to_wide(&sub);
         let mut hkey = HKEY::default();
@@ -55,7 +56,8 @@ fn read_reg_gpu_meta() -> (String, u64) {
         };
         let mut desc = String::new();
         if ok.is_ok() && dtype == REG_SZ && len >= 2 {
-            let u16s: Vec<u16> = buf[..len as usize]
+            let capped = (len as usize).min(buf.len());
+            let u16s: Vec<u16> = buf[..capped]
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .take_while(|&x| x != 0)
@@ -99,9 +101,14 @@ fn read_reg_gpu_meta() -> (String, u64) {
         unsafe {
             let _ = RegCloseKey(hkey);
         }
-        return (desc, vram_mb);
+        // Prefer the adapter with the highest dedicated VRAM (selects discrete GPU on hybrid systems)
+        match best {
+            None => best = Some((desc, vram_mb)),
+            Some((_, prev_mb)) if vram_mb > prev_mb => best = Some((desc, vram_mb)),
+            _ => {}
+        }
     }
-    ("GPU".to_string(), 0)
+    best.unwrap_or_else(|| ("GPU".to_string(), 0))
 }
 
 pub struct GpuMonitor {
@@ -156,19 +163,25 @@ impl GpuMonitor {
         if st != PDH_MORE_DATA || buf_size == 0 || item_count == 0 {
             return Vec::new();
         }
-        let mut raw = vec![0u8; buf_size as usize];
+        // Allocate 8-byte aligned buffer (`Vec<u64>`) matching PDH_FMT_COUNTERVALUE_ITEM_W alignment!
+        let words = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut raw = vec![0u64; words];
+        let byte_cap = raw.len() * std::mem::size_of::<u64>();
+        let mut actual_buf_size = byte_cap as u32;
         let ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
         let st2 = PdhGetFormattedCounterArrayW(
             counter,
             PDH_FMT_DOUBLE,
-            &mut buf_size,
+            &mut actual_buf_size,
             &mut item_count,
             Some(ptr),
         );
         if st2 != 0 {
             return Vec::new();
         }
-        let items = std::slice::from_raw_parts(ptr, item_count as usize);
+        let max_items = byte_cap / std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        let count = (item_count as usize).min(max_items);
+        let items = std::slice::from_raw_parts(ptr, count);
         let mut vals = Vec::with_capacity(items.len());
         for it in items {
             if it.FmtValue.CStatus == 0 {

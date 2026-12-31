@@ -102,9 +102,27 @@ pub fn capture_pc_screenshot(dir: &Path) -> Result<String, String> {
         if w <= 0 || h <= 0 {
             return Err("Invalid screen size".into());
         }
+        let Some(buf_bytes) = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return Err("Screen dimensions overflow".into());
+        };
         let hdc_screen = GetDC(None);
+        if hdc_screen.0.is_null() {
+            return Err("GetDC failed".into());
+        }
         let hdc_mem = CreateCompatibleDC(hdc_screen);
+        if hdc_mem.0.is_null() {
+            ReleaseDC(None, hdc_screen);
+            return Err("CreateCompatibleDC failed".into());
+        }
         let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
+        if hbm.0.is_null() {
+            let _ = DeleteDC(hdc_mem);
+            ReleaseDC(None, hdc_screen);
+            return Err("CreateCompatibleBitmap failed".into());
+        }
         let old = SelectObject(hdc_mem, hbm);
         let _ = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, 0, 0, SRCCOPY);
 
@@ -121,7 +139,7 @@ pub fn capture_pc_screenshot(dir: &Path) -> Result<String, String> {
             ..Default::default()
         };
 
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut bgra = vec![0u8; buf_bytes];
         let lines = GetDIBits(
             hdc_mem,
             hbm,

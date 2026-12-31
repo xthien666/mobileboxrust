@@ -3,9 +3,22 @@ param(
     [string]$Mode = "status"
 )
 
-$adb = "C:\Users\THIEN\AppData\Local\Android\Sdk\platform-tools\adb.exe"
-if (-not (Test-Path $adb)) {
-    Write-Error "Khong tim thay adb.exe tai $adb"
+function Resolve-AdbExe {
+    $candidates = @(
+        $(if ($env:ANDROID_HOME) { Join-Path $env:ANDROID_HOME "platform-tools\adb.exe" }),
+        $(if ($env:ANDROID_SDK_ROOT) { Join-Path $env:ANDROID_SDK_ROOT "platform-tools\adb.exe" }),
+        "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
+    ) | Where-Object { $_ -and (Test-Path $_) }
+    $found = $candidates | Select-Object -First 1
+    if ($found) { return $found }
+    $cmd = Get-Command adb -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+$adb = Resolve-AdbExe
+if (-not $adb) {
+    Write-Error "Khong tim thay adb.exe (hay dat ANDROID_HOME hoac them platform-tools vao PATH)."
     exit 1
 }
 
@@ -115,6 +128,8 @@ echo "Da ap dung xong toi uu giam tieu thu dien."
     "restore" {
         Write-Host "=== KHOI PHUC CAI DAT MAC DINH ===" -ForegroundColor Yellow
         $script = @'
+settings put system screen_brightness_mode 1
+settings put system screen_off_timeout 60000
 settings put system high_brightness_mode_user_enable 1
 settings put system screen_mode_automatic_setting 1
 settings put global window_animation_scale 1
@@ -122,7 +137,10 @@ settings put global transition_animation_scale 1
 settings put global animator_duration_scale 1
 
 settings put system vibrate_when_ringing 1
+settings put system haptic_feedback_enabled 1
+settings put system sound_effects_enabled 1
 settings put system lockscreen_sounds_enabled 1
+settings put system dtmf_tone 1
 settings put global charging_sounds_enabled 1
 settings put global power_sounds_enabled 1
 
@@ -141,15 +159,20 @@ settings put secure double_tap_to_wake 1
 settings put secure wake_gesture_enabled 1
 settings put secure biometrics_auto_wakeup_enabled 1
 
+svc data enable
 settings put system nearby_scanning_enabled 1
+settings put global wifi_scan_always_enabled 1
 settings put global wifi_wakeup_enabled 1
 settings put global wifi_networks_available_notification_on 1
 settings put global assisted_gps_enabled 1
 settings put secure location_providers_allowed +gps
 settings put secure location_providers_allowed +network
+settings put secure location_mode 3
 
-settings put global restricted_device_performance '1, 1'
-settings put global psm_network_power_saving '0, 1'
+settings put global restricted_device_performance '0, 0'
+settings put global psm_network_power_saving '0, 0'
+settings put global low_power_back_data_off 0
+settings put global low_power_sticky 0
 settings put global low_power 0
 
 for pkg in \
@@ -167,6 +190,7 @@ for pkg in \
   com.android.vending
 do
   cmd appops set --user 0 "$pkg" RUN_IN_BACKGROUND allow 2>/dev/null
+  am set-inactive "$pkg" false 2>/dev/null
 done
 echo "Da khoi phuc cai dat goc."
 '@

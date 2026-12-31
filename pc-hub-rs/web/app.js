@@ -31,6 +31,8 @@
     sparkTick: 0,
     sparkW: 0,
     sparkH: 0,
+    eventSource: null,
+    pollTimer: null,
     lastVals: {}
   };
 
@@ -49,7 +51,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function showToast(msg) {
@@ -67,6 +70,16 @@
     return h;
   }
 
+  function isLoopbackHost() {
+    var h = location.hostname || "";
+    return h === "127.0.0.1" || h === "localhost" || h === "::1";
+  }
+
+  function withPinQuery(url) {
+    if (!state.lanPin || isLoopbackHost()) return url;
+    return url + (url.indexOf("?") === -1 ? "?" : "&") + "pin=" + encodeURIComponent(state.lanPin);
+  }
+
   function apiFetch(url, opts) {
     opts = opts || {};
     opts.headers = apiHeaders();
@@ -74,11 +87,32 @@
       if (r.status === 401) {
         var pin = prompt("Nhập mã PIN bảo vệ PC Hub:");
         if (pin !== null) {
-          state.lanPin = pin.trim();
-          localStorage.setItem("pc_hub_pin", state.lanPin);
-          opts.headers = apiHeaders();
-          return fetch(url, opts).then(function (r2) { return r2.json(); });
+          var cand = pin.trim();
+          var retryHeaders = { "Content-Type": "application/json" };
+          if (cand) retryHeaders["X-Hub-Pin"] = cand;
+          opts.headers = retryHeaders;
+          return fetch(url, opts).then(function (r2) {
+            if (!r2.ok) {
+              showToast(r2.status === 429 ? "Sai PIN quá nhiều lần, chờ 30 giây!" : "Mã PIN không đúng!");
+              throw new Error("HTTP " + r2.status);
+            }
+            state.lanPin = cand;
+            localStorage.setItem("pc_hub_pin", cand);
+            return r2.json();
+          });
         }
+        throw new Error("PIN cancelled");
+      }
+      if (r.status === 429) {
+        showToast("Sai PIN quá nhiều lần, chờ 30 giây!");
+        throw new Error("Rate limited");
+      }
+      if (r.status === 403) {
+        showToast("Truy cập bị chặn (chỉ cho phép USB 127.0.0.1 hoặc bật LAN + PIN).");
+        throw new Error("Forbidden");
+      }
+      if (!r.ok) {
+        throw new Error("HTTP " + r.status);
       }
       return r.json();
     });
@@ -307,21 +341,36 @@
     plot(state.historyCpu, "#38BDF8");
   }
 
+  function disconnectStream() {
+    if (state.eventSource) {
+      try { state.eventSource.close(); } catch (_) {}
+      state.eventSource = null;
+    }
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
   function connectStream() {
+    disconnectStream();
     if (window.EventSource) {
-      var es = new EventSource("/api/stream");
+      var es = new EventSource(withPinQuery("/api/stream"));
+      state.eventSource = es;
       es.onmessage = function (ev) {
         try { renderMetrics(JSON.parse(ev.data)); } catch (e) {}
       };
       es.onerror = function () { el("liveDot").classList.remove("online"); };
     } else {
-      setInterval(function () {
-        fetch("/api/metrics").then(function (r) { return r.json(); }).then(renderMetrics).catch(function () {
+      state.pollTimer = setInterval(function () {
+        apiFetch("/api/metrics").then(renderMetrics).catch(function () {
           el("liveDot").classList.remove("online");
         });
       }, 2000);
     }
   }
+  window.addEventListener("beforeunload", disconnectStream);
+  window.addEventListener("pagehide", disconnectStream);
 
   // ===== TOPBAR TIKTOK IN-ZONE-3 SPLIT TOGGLE =====
   var ttBtn = el("tiktokPill");
@@ -454,11 +503,11 @@
   });
 
   el("btnRefreshAudio").addEventListener("click", function () {
-    fetch("/api/audio").then(function (r) { return r.json(); }).then(function (res) {
+    apiFetch("/api/audio").then(function (res) {
       state.audioSig = "";
       renderAudio(res);
       showToast("Đã cập nhật thiết bị âm thanh");
-    });
+    }).catch(function () {});
   });
 
   // PC Media / Lock / Screenshot Buttons
@@ -482,7 +531,7 @@
 
   function refreshSingleFrame() {
     if (isAndroid || !state.liveActive) return;
-    var url = "/api/phone/frame?t=" + Date.now();
+    var url = withPinQuery("/api/phone/frame?t=" + Date.now());
     var loader = new Image();
     loader.onload = function () {
       img.src = loader.src;
@@ -694,11 +743,11 @@
   // All Phone Apps Modal
   el("btnAllPhoneApps").addEventListener("click", function () {
     el("appsModal").classList.remove("hidden");
-    el("allAppsList").innerHTML = "Đang đọc ứng dụng trên SM-G5700...";
-    fetch("/api/phone/apps").then(function (r) { return r.json(); }).then(function (data) {
-      var apps = data.apps || [];
+    el("allAppsList").textContent = "Đang đọc ứng dụng trên SM-G5700...";
+    apiFetch("/api/phone/apps").then(function (data) {
+      var apps = (data && data.apps) || [];
       if (!apps.length) {
-        el("allAppsList").innerHTML = "Điện thoại chưa kết nối ADB.";
+        el("allAppsList").textContent = "Điện thoại chưa kết nối ADB.";
         return;
       }
       var html = "";
@@ -715,6 +764,8 @@
           });
         })(mbtns[j]);
       }
+    }).catch(function () {
+      el("allAppsList").textContent = "Không đọc được danh sách ứng dụng (kiểm tra kết nối PC Hub / PIN).";
     });
   });
   el("btnCloseApps").addEventListener("click", function () { el("appsModal").classList.add("hidden"); });
@@ -722,7 +773,9 @@
 
   // Settings Modal
   function loadConfig() {
-    fetch("/api/config").then(function (r) { return r.json(); }).then(function (cfg) {
+    apiFetch("/api/config").then(function (cfg) {
+      if (!cfg) return;
+      if (el("cfgLanEnabled")) el("cfgLanEnabled").checked = cfg.lan_enabled === true;
       if (el("cfgKvmEnabled")) el("cfgKvmEnabled").checked = cfg.kvm_enabled !== false;
       if (el("cfgKvmEdgeSlide")) el("cfgKvmEdgeSlide").checked = cfg.kvm_edge_slide === true;
       if (el("cfgKvmToggleKey")) el("cfgKvmToggleKey").value = cfg.kvm_toggle_key || "F9";
@@ -734,22 +787,31 @@
   el("settingsForm").addEventListener("submit", function (e) {
     e.preventDefault();
     var payload = {
+      lan_enabled: el("cfgLanEnabled") ? el("cfgLanEnabled").checked : false,
       kvm_enabled: el("cfgKvmEnabled") ? el("cfgKvmEnabled").checked : true,
       kvm_edge_slide: el("cfgKvmEdgeSlide") ? el("cfgKvmEdgeSlide").checked : false,
       kvm_toggle_key: el("cfgKvmToggleKey") ? el("cfgKvmToggleKey").value : "F9",
       auto_sleep_phone: el("cfgAutoSleep") ? el("cfgAutoSleep").checked : true
     };
     var p = el("cfgPin").value.trim();
-    if (p) { payload.lan_pin = p; state.lanPin = p; localStorage.setItem("pc_hub_pin", p); }
-    apiFetch("/api/config", { method: "POST", body: JSON.stringify(payload) }).then(function () {
+    if (p) { payload.lan_pin = p; }
+    apiFetch("/api/config", { method: "POST", body: JSON.stringify(payload) }).then(function (res) {
+      if (res && res.ok === false) {
+        showToast(res.message || "Không lưu được cài đặt.");
+        return;
+      }
+      if (p) {
+        state.lanPin = p;
+        localStorage.setItem("pc_hub_pin", p);
+      }
       el("cfgPin").value = "";
       el("settingsModal").classList.add("hidden");
-      showToast("Đã lưu cài đặt!");
-    });
+      showToast((res && res.message) || "Đã lưu cài đặt!");
+    }).catch(function () {});
   });
 
   // Boot
   loadConfig();
-  fetch("/api/audio").then(function (r) { return r.json(); }).then(renderAudio).catch(function () {});
+  apiFetch("/api/audio").then(renderAudio).catch(function () {});
   connectStream();
 })();

@@ -22,11 +22,17 @@ if (-not (Test-Path $exePath)) {
 }
 
 $ws = New-Object -ComObject WScript.Shell
-$sc = $ws.CreateShortcut($lnkPath)
-$sc.TargetPath = $exePath
-$sc.WorkingDirectory = $PSScriptRoot
-$sc.Description = "PC Hub v4 (Rust) - Smart Desk & SM-G5700 Controller"
-$sc.Save()
+$sc = $null
+try {
+    $sc = $ws.CreateShortcut($lnkPath)
+    $sc.TargetPath = $exePath
+    $sc.WorkingDirectory = $PSScriptRoot
+    $sc.Description = "PC Hub v4 (Rust) - Smart Desk & SM-G5700 Controller"
+    $sc.Save()
+} finally {
+    if ($sc) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sc) }
+    if ($ws) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ws) }
+}
 
 Write-Host "Da cai dat PC Hub (Rust) tu dong khoi dong cung Windows:" -ForegroundColor Green
 Write-Host "  Shortcut: $lnkPath"

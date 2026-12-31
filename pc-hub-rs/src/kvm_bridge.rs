@@ -1,10 +1,10 @@
 use serde::Serialize;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -41,7 +41,7 @@ static EDGE_PUSH_TICKS: AtomicI32 = AtomicI32::new(0);
 static ENTER_MS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CONN_ID: AtomicU64 = AtomicU64::new(0);
 
-static OUT_TX: OnceLock<Mutex<Option<mpsc::Sender<String>>>> = OnceLock::new();
+static OUT_TX: OnceLock<Mutex<Option<mpsc::SyncSender<String>>>> = OnceLock::new();
 
 #[derive(Clone, Debug, Serialize)]
 pub struct KvmStatus {
@@ -110,7 +110,7 @@ pub fn send_cmd(cmd: String) {
     if let Some(lock) = OUT_TX.get() {
         if let Ok(guard) = lock.lock() {
             if let Some(ref tx) = *guard {
-                let _ = tx.send(cmd);
+                let _ = tx.try_send(cmd);
             }
         }
     }
@@ -120,7 +120,10 @@ pub fn send_zone3_url(url: &str) -> bool {
     if !is_connected() {
         return false;
     }
-    send_cmd(format!("L {}\n", url.trim()));
+    let Some(clean) = crate::security::sanitize_kvm_url(url) else {
+        return false;
+    };
+    send_cmd(format!("L {}\n", clean));
     true
 }
 
@@ -283,9 +286,41 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
-fn handle_client(mut stream: TcpStream, conn_id: u64) {
+fn handle_client(mut stream: TcpStream, conn_id: u64, lan_pin: String) {
     let _ = stream.set_nodelay(true);
-    let (tx, rx) = mpsc::channel::<String>();
+    let is_loopback = stream
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+
+    // Non-loopback KVM clients (LAN mode) MUST authenticate with `AUTH <pin>\n` before hijacking OUT_TX!
+    if !is_loopback {
+        if lan_pin.is_empty() {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let Ok(reader_stream) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(reader_stream);
+        let mut auth_line = String::new();
+        let Ok(n) = reader.read_line(&mut auth_line) else {
+            return;
+        };
+        if n == 0 || n > 128 {
+            return;
+        }
+        let supplied = auth_line
+            .trim()
+            .strip_prefix("AUTH ")
+            .unwrap_or("");
+        if !crate::security::ct_eq(supplied.as_bytes(), lan_pin.as_bytes()) {
+            return;
+        }
+        let _ = stream.set_read_timeout(None);
+    }
+
+    let (tx, rx) = mpsc::sync_channel::<String>(256);
     if let Some(lock) = OUT_TX.get() {
         if let Ok(mut g) = lock.lock() {
             *g = Some(tx);
@@ -313,7 +348,7 @@ fn handle_client(mut stream: TcpStream, conn_id: u64) {
     }
 }
 
-pub fn start(port: u16, enabled: bool, edge_slide: bool) {
+pub fn start(port: u16, bind_lan: bool, lan_pin: String, enabled: bool, edge_slide: bool) {
     let _ = OUT_TX.set(Mutex::new(None));
     KVM_ENABLED.store(enabled, Ordering::Relaxed);
     EDGE_SLIDE.store(edge_slide, Ordering::Relaxed);
@@ -322,14 +357,20 @@ pub fn start(port: u16, enabled: bool, edge_slide: bool) {
         let _ = SetProcessDPIAware();
     }
 
-    // Thread 1: TCP KVM server
+    // Thread 1: TCP KVM server (binds strictly to 127.0.0.1 unless LAN + PIN opted in!)
+    let bind_host = if bind_lan && !lan_pin.is_empty() {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
     thread::spawn(move || {
         let mut next_id: u64 = 1;
-        if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)) {
+        if let Ok(listener) = TcpListener::bind((bind_host, port)) {
             for stream in listener.incoming().flatten() {
                 let cid = next_id;
                 next_id += 1;
-                thread::spawn(move || handle_client(stream, cid));
+                let pin_clone = lan_pin.clone();
+                thread::spawn(move || handle_client(stream, cid, pin_clone));
             }
         }
     });
@@ -341,7 +382,7 @@ pub fn start(port: u16, enabled: bool, edge_slide: bool) {
             Ok(_hook) => {
                 HOOK_OK.store(true, Ordering::SeqCst);
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }

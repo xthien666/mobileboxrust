@@ -5,9 +5,22 @@ param(
     [switch]$IncludeChinaSocial
 )
 
-$adb = "C:\Users\THIEN\AppData\Local\Android\Sdk\platform-tools\adb.exe"
-if (-not (Test-Path $adb)) {
-    Write-Error "Khong tim thay adb.exe tai $adb"
+function Resolve-AdbExe {
+    $candidates = @(
+        $(if ($env:ANDROID_HOME) { Join-Path $env:ANDROID_HOME "platform-tools\adb.exe" }),
+        $(if ($env:ANDROID_SDK_ROOT) { Join-Path $env:ANDROID_SDK_ROOT "platform-tools\adb.exe" }),
+        "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
+    ) | Where-Object { $_ -and (Test-Path $_) }
+    $found = $candidates | Select-Object -First 1
+    if ($found) { return $found }
+    $cmd = Get-Command adb -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+$adb = Resolve-AdbExe
+if (-not $adb) {
+    Write-Error "Khong tim thay adb.exe (hay dat ANDROID_HOME hoac them platform-tools vao PATH)."
     exit 1
 }
 

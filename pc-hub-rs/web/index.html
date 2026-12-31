@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self';">
   <meta name="theme-color" content="#040612">
   <meta name="mobile-web-app-capable" content="yes">
   <title>PC Hub — Vũ Trụ v4 (Rust)</title>
@@ -230,9 +231,13 @@
         <button class="icon-btn" id="btnCloseSettings" aria-label="Đóng">✕</button>
       </div>
       <form id="settingsForm" class="settings-form">
+        <label style="flex-direction:row;align-items:center;color:#F1F5FF;">
+          <input type="checkbox" id="cfgLanEnabled" style="margin-right:8px;">
+          <span>Cho phép truy cập qua Wi-Fi LAN (mặc định chỉ USB 127.0.0.1 — bắt buộc có PIN)</span>
+        </label>
         <label>
-          <span>Mã PIN bảo vệ điều khiển qua Wi-Fi LAN (tùy chọn)</span>
-          <input type="password" id="cfgPin" placeholder="Để trống nếu không đặt hoặc giữ nguyên">
+          <span>Mã PIN bảo vệ điều khiển qua Wi-Fi LAN (>= 4 ký tự nếu bật LAN)</span>
+          <input type="password" id="cfgPin" autocomplete="off" placeholder="Để trống để giữ nguyên PIN hiện tại">
         </label>
         <label>
           <span>Phím tắt chuyển nhanh điều khiển PC ↔ Điện thoại</span>

@@ -1,10 +1,12 @@
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 
 const CF_UNICODETEXT: u32 = 13;
 const MAX_CLIP_BYTES: usize = 64 * 1024;
@@ -23,10 +25,13 @@ pub fn read_pc_clipboard() -> Option<String> {
         let mut result = None;
         if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
             if !h.0.is_null() {
-                let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
-                if !ptr.is_null() {
+                let hglob = HGLOBAL(h.0);
+                let byte_cap = GlobalSize(hglob);
+                let max_u16 = (byte_cap / 2).min(MAX_CLIP_BYTES / 2);
+                let ptr = GlobalLock(hglob) as *const u16;
+                if !ptr.is_null() && max_u16 > 0 {
                     let mut len = 0usize;
-                    while len < MAX_CLIP_BYTES / 2 && *ptr.add(len) != 0 {
+                    while len < max_u16 && *ptr.add(len) != 0 {
                         len += 1;
                     }
                     let slice = std::slice::from_raw_parts(ptr, len);
@@ -34,7 +39,9 @@ pub fn read_pc_clipboard() -> Option<String> {
                     if !s.is_empty() && s.len() <= MAX_CLIP_BYTES {
                         result = Some(s);
                     }
-                    let _ = GlobalUnlock(HGLOBAL(h.0));
+                    let _ = GlobalUnlock(hglob);
+                } else if !ptr.is_null() {
+                    let _ = GlobalUnlock(hglob);
                 }
             }
         }
@@ -66,12 +73,17 @@ pub fn write_pc_clipboard(text: &str) -> bool {
         };
         let dst = GlobalLock(hmem) as *mut u16;
         if dst.is_null() {
+            let _ = GlobalFree(hmem);
             let _ = CloseClipboard();
             return false;
         }
         ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
         let _ = GlobalUnlock(hmem);
         let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok();
+        if !ok {
+            // Ownership only transfers to OS when SetClipboardData succeeds
+            let _ = GlobalFree(hmem);
+        }
         let _ = CloseClipboard();
         ok
     }
