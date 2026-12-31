@@ -31,8 +31,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const PW_CLIENTONLY_FULL: u32 = 0x00000003; // PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2)
-const STREAM_W: i32 = 360;
+const STREAM_W: i32 = 460;
 const STREAM_H: i32 = 640;
+const WIN_W: i32 = 460;
+const WIN_H: i32 = 682;
 const JPEG_QUALITY: u8 = 68;
 const TARGET_FRAME_MS: u64 = 45; // ~22 FPS (smooth video, <1.5% PC CPU, ~400 KB/s over USB)
 
@@ -179,10 +181,12 @@ fn find_tiktok_hwnd() -> Option<HWND> {
     }
 }
 
-/// Clears Brave crash-restore session files in our isolated tiktok-pc-profile so Brave NEVER opens 2 duplicate windows!
+/// Clears Brave crash-restore sessions AND stale MV3 Service Worker ScriptCache in tiktok-pc-profile
+/// (keeps Cookies/Login Data 100% intact so user stays logged in, while ensuring bg_v18.js always runs fresh!).
 fn clear_brave_crash_sessions(profile_dir: &PathBuf) {
     let def = profile_dir.join("Default");
     let _ = std::fs::remove_dir_all(def.join("Sessions"));
+    let _ = std::fs::remove_dir_all(def.join("Service Worker").join("ScriptCache"));
     for name in ["Current Session", "Current Tabs", "Last Session", "Last Tabs"] {
         let _ = std::fs::remove_file(def.join(name));
     }
@@ -344,14 +348,14 @@ fn capture_window_jpeg_360x640(hwnd: HWND) -> Option<Vec<u8>> {
 const EXT_MANIFEST_JSON: &str = r#"{
   "manifest_version": 3,
   "name": "PC Hub TikTok Isolated Phone Audio",
-  "version": "1.7",
+  "version": "1.8",
   "permissions": ["declarativeNetRequest", "tabs"],
   "host_permissions": [
     "*://*/*",
     "http://127.0.0.1:8765/*"
   ],
   "background": {
-    "service_worker": "bg.js"
+    "service_worker": "bg_v18.js"
   },
   "declarative_net_request": {
     "rule_resources": [{
@@ -499,8 +503,9 @@ const EXT_RULES_JSON: &str = r#"[
 
 const EXT_BG_JS: &str = r#"let ws = null;
 let connecting = false;
-let lastInfo = "sw_started";
+let lastInfo = "sw18_started";
 let activePort = null;
+let bgCmds = 0;
 
 function dedupTabs(keepTabId) {
   try {
@@ -530,6 +535,7 @@ function connectWs() {
       if (typeof ev.data === "string" && activePort) {
         try {
           const cmd = JSON.parse(ev.data);
+          bgCmds++;
           activePort.postMessage({ cmd });
         } catch (_) {}
       }
@@ -587,8 +593,8 @@ chrome.runtime.onConnect.addListener((port) => {
     } else if (msg && msg.fallback) {
       try { ws.send("__FALLBACK__:" + msg.fallback); } catch (_) {}
     } else if (msg && msg.info) {
-      lastInfo = msg.info;
-      try { ws.send(msg.info); } catch (_) {}
+      lastInfo = "bg=18/" + bgCmds + " " + msg.info;
+      try { ws.send(lastInfo); } catch (_) {}
     }
   });
 });
@@ -614,6 +620,68 @@ const EXT_CONTENT_JS: &str = r##"(function () {
   var anyPlaying = false;
   var silentRun = 0;
   var lastCmd = "none";
+
+  // Inject clean full-bleed dark mode CSS: hides TikTok's bright white left sidebar & bottom gaps so video fills 100%!
+  function injectCleanStageCss() {
+    try {
+      if (document.getElementById("__pchub_clean_css")) return;
+      var root = document.head || document.documentElement;
+      if (!root) return;
+      var st = document.createElement("style");
+      st.id = "__pchub_clean_css";
+      st.textContent = [
+        "html, body, #app, main, [class*='DivBodyContainer'], [class*='DivLayoutContainer'], [class*='MainContent'] {",
+        "  background: #000000 !important; background-color: #000000 !important;",
+        "  margin: 0 !important; padding: 0 !important; overflow-x: hidden !important;",
+        "}",
+        "[data-e2e='nav-sidebar'], [class*='SideNav'], [class*='DivSideNav'], [class*='SideNavContainer'],",
+        "[class*='DivLeftSidebar'], [class*='LeftSidebar'], [class*='NavBar'], [class*='BottomBanner'],",
+        "[class*='DivPromotion'], [class*='FixedBottom'] {",
+        "  display: none !important; width: 0 !important; min-width: 0 !important; max-width: 0 !important;",
+        "}",
+        "[id='main-content-homepage_hot'], [id='column-list-container'], [class*='DivMainContainer'], [class*='ColumnList'] {",
+        "  width: 100vw !important; max-width: 100vw !important; margin-left: 0 !important; padding-left: 0 !important; padding-right: 0 !important;",
+        "  background: #000000 !important;",
+        "}",
+        "article, [data-e2e='recommend-list-item-container'], [id^='column-item-video-container-'] {",
+        "  max-width: 100vw !important; margin: 0 auto !important; padding: 0 !important; background: #000000 !important;",
+        "}",
+        "::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; }"
+      ].join("\n");
+      root.appendChild(st);
+    } catch (_) {}
+  }
+
+  // Also dynamically hide any narrow left icon sidebar even if TikTok obfuscates CSS class names!
+  function hideWhiteLeftSidebar() {
+    try {
+      var vw = window.innerWidth || 460;
+      var vh = window.innerHeight || 640;
+      var leftEl = document.elementFromPoint(18, Math.round(vh * 0.45));
+      while (leftEl && leftEl !== document.body && leftEl !== document.documentElement) {
+        var r = leftEl.getBoundingClientRect();
+        if (r.left <= 6 && r.width >= 40 && r.width <= 115 && r.height >= vh * 0.6) {
+          leftEl.style.setProperty("display", "none", "important");
+          leftEl.style.setProperty("width", "0px", "important");
+          break;
+        }
+        leftEl = leftEl.parentElement;
+      }
+      // Remove any leftover left margin/padding on sibling main container
+      var midEl = document.elementFromPoint(Math.round(vw * 0.6), Math.round(vh * 0.5));
+      while (midEl && midEl !== document.body && midEl !== document.documentElement) {
+        var mr = midEl.getBoundingClientRect();
+        if (mr.left >= 40 && mr.left <= 120 && mr.height >= vh * 0.6) {
+          midEl.style.setProperty("margin-left", "0px", "important");
+          midEl.style.setProperty("padding-left", "0px", "important");
+          midEl.style.setProperty("left", "0px", "important");
+          midEl.style.setProperty("width", "100vw", "important");
+          midEl.style.setProperty("max-width", "100vw", "important");
+        }
+        midEl = midEl.parentElement;
+      }
+    } catch (_) {}
+  }
 
   function getActiveMedia() {
     var vids = document.querySelectorAll("video");
@@ -1025,6 +1093,8 @@ const EXT_CONTENT_JS: &str = r##"(function () {
 
   var tickCount = 0;
   function scan() {
+    injectCleanStageCss();
+    if (tickCount % 4 === 0) hideWhiteLeftSidebar();
     var vids = document.querySelectorAll("video, audio");
     var playing = false;
     for (var i = 0; i < vids.length; i++) {
@@ -1063,10 +1133,11 @@ const EXT_CONTENT_JS: &str = r##"(function () {
 fn ensure_audio_extension(data_dir: &PathBuf) -> PathBuf {
     let ext_dir = data_dir.join("tiktok-audio-ext");
     let _ = std::fs::create_dir_all(&ext_dir);
+    let _ = std::fs::remove_file(ext_dir.join("bg.js")); // remove legacy cached SW filename
     let _ = std::fs::write(ext_dir.join("manifest.json"), EXT_MANIFEST_JSON);
     let _ = std::fs::write(ext_dir.join("rules.json"), EXT_RULES_JSON);
     let _ = std::fs::write(ext_dir.join("cors_patch.js"), EXT_CORS_PATCH_JS);
-    let _ = std::fs::write(ext_dir.join("bg.js"), EXT_BG_JS);
+    let _ = std::fs::write(ext_dir.join("bg_v18.js"), EXT_BG_JS);
     let _ = std::fs::write(ext_dir.join("content.js"), EXT_CONTENT_JS);
     ext_dir
 }
@@ -1134,8 +1205,8 @@ impl TikTokStreamer {
                 let _ = Command::new(browser)
                     .args([
                         "--app=https://www.tiktok.com/foryou",
-                        "--window-size=430,806",
-                        "--window-position=1420,40",
+                        "--window-size=460,682",
+                        "--window-position=1400,40",
                         "--no-first-run",
                         "--no-default-browser-check",
                         "--disable-session-crashed-bubble",
@@ -1173,8 +1244,8 @@ impl TikTokStreamer {
                         HWND_BOTTOM,
                         -2400,
                         40,
-                        430,
-                        806,
+                        WIN_W,
+                        WIN_H,
                         SWP_NOACTIVATE,
                     );
                 } else {
@@ -1184,8 +1255,8 @@ impl TikTokStreamer {
                         HWND_TOP,
                         0,
                         0,
-                        430,
-                        806,
+                        WIN_W,
+                        WIN_H,
                         SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
                     );
                 }
@@ -1381,8 +1452,8 @@ impl TikTokStreamer {
                             HWND_BOTTOM,
                             -2400,
                             40,
-                            430,
-                            806,
+                            WIN_W,
+                            WIN_H,
                             SWP_NOACTIVATE,
                         );
                     }
@@ -1397,10 +1468,10 @@ impl TikTokStreamer {
                             let _ = SetWindowPos(
                                 hwnd,
                                 HWND_TOP,
-                                1420,
+                                1400,
                                 40,
-                                430,
-                                806,
+                                WIN_W,
+                                WIN_H,
                                 SWP_NOZORDER,
                             );
                         }

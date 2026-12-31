@@ -1215,10 +1215,19 @@ public class MainActivity extends Activity {
         bg.setCornerRadius(dp(8));
         bg.setStroke(dp(1), borderColor);
         b.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(34), dp(34));
-        lp.setMargins(0, dp(4), 0, dp(4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(28), dp(34));
+        lp.setMargins(0, dp(3), 0, dp(3));
         b.setLayoutParams(lp);
-        b.setOnClickListener(click);
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                v.animate().scaleX(0.86f).scaleY(0.86f).setDuration(55).withEndAction(new Runnable() {
+                    @Override public void run() {
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(75).start();
+                    }
+                }).start();
+                click.onClick(v);
+            }
+        });
         return b;
     }
 
@@ -1239,8 +1248,9 @@ public class MainActivity extends Activity {
         tiktokFrame.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         tiktokStreamView = new ImageView(this);
-        tiktokStreamView.setBackgroundColor(Color.parseColor("#040612"));
-        tiktokStreamView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        tiktokStreamView.setBackgroundColor(Color.BLACK);
+        // Full-bleed CENTER_CROP fills 100% of Zone 3 right up to the slim control rail (zero side gaps!)
+        tiktokStreamView.setScaleType(ImageView.ScaleType.CENTER_CROP);
         tiktokStreamView.setLayoutParams(new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ));
@@ -1268,15 +1278,11 @@ public class MainActivity extends Activity {
                                 sendTikTokPcInput("like", null, null);
                             } else {
                                 lastTapTikTokMs = now;
-                                // Map tap point inside FIT_CENTER 9:16 video rect to normalized 0..1
+                                // Map tap point directly inside full-bleed CENTER_CROP view (0..1)
                                 float vw = Math.max(1f, v.getWidth());
                                 float vh = Math.max(1f, v.getHeight());
-                                float vidW = Math.min(vw, vh * 9.0f / 16.0f);
-                                float vidH = vidW * 16.0f / 9.0f;
-                                float left = (vw - vidW) * 0.5f;
-                                float top = (vh - vidH) * 0.5f;
-                                float nx = Math.max(0.02f, Math.min(0.98f, (ev.getX() - left) / Math.max(1f, vidW)));
-                                float ny = Math.max(0.02f, Math.min(0.98f, (ev.getY() - top) / Math.max(1f, vidH)));
+                                float nx = Math.max(0.02f, Math.min(0.98f, ev.getX() / vw));
+                                float ny = Math.max(0.02f, Math.min(0.98f, ev.getY() / vh));
                                 sendTikTokPcInput("tap", nx, ny);
                             }
                             return true;
@@ -1341,13 +1347,13 @@ public class MainActivity extends Activity {
         tiktokFrame.addView(tiktokIdleOverlay);
         row.addView(tiktokFrame);
 
-        // Right Slim Native Control Rail (sits cleanly beside the 9:16 video, NEVER covers it!)
+        // Ultra-Slim Right Native Control Rail (32dp wide -> maximizes TikTok video screen ratio!)
         LinearLayout rail = new LinearLayout(this);
         rail.setOrientation(LinearLayout.VERTICAL);
         rail.setGravity(Gravity.CENTER);
-        rail.setBackgroundColor(Color.parseColor("#080D20"));
-        rail.setPadding(dp(3), dp(6), dp(3), dp(6));
-        rail.setLayoutParams(new LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.MATCH_PARENT));
+        rail.setBackgroundColor(Color.parseColor("#050816"));
+        rail.setPadding(dp(2), dp(4), dp(2), dp(4));
+        rail.setLayoutParams(new LinearLayout.LayoutParams(dp(32), ViewGroup.LayoutParams.MATCH_PARENT));
 
         rail.addView(makeStreamRailBtn("▲", Color.parseColor("#38BDF8"), Color.parseColor("#BAE6FD"), new View.OnClickListener() {
             @Override public void onClick(View v) { sendTikTokPcInput("prev", null, null); }
