@@ -15,3 +15,8 @@ pc-hub/pc-hub.exe
 pc-hub/data/
 pc-hub/screenshots/
 *.log
+
+# Python bytecode & local knowledge graph cache
+**/__pycache__/
+*.pyc
+graphify-out/

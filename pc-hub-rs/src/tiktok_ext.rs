@@ -360,8 +360,11 @@ const EXT_CONTENT_JS: &str = r##"(function () {
   var silentRun = 0;
   var lastCmd = "none";
   var sidebarHideRuns = 0;
+  var cleanUiEnabled = false;
 
-  // Inject clean full-bleed dark mode CSS: hides TikTok's bright white left sidebar & bottom gaps so video fills 100%!
+  // Inject clean full-bleed dark mode CSS: hides TikTok's bright white left sidebar & bottom gaps,
+  // plus supports instant toggleable Clean Mode (hides captions/author/Follow/seekbar/right heart rail via opacity:0
+  // so 100% of video is unobstructed while keeping remote Like/Play buttons clickable!).
   function injectCleanStageCss() {
     try {
       if (document.getElementById("__pchub_clean_css")) return;
@@ -386,9 +389,116 @@ const EXT_CONTENT_JS: &str = r##"(function () {
         "article, [data-e2e='recommend-list-item-container'], [id^='column-item-video-container-'] {",
         "  max-width: 100vw !important; margin: 0 auto !important; padding: 0 !important; background: #000000 !important;",
         "}",
+        "html.__pchub_clean_ui [data-pchub-ui='1']:not(:has(video)):not(:has(canvas)),",
+        "html.__pchub_clean_ui [data-e2e='video-desc']:not(:has(video)), html.__pchub_clean_ui [data-e2e='browse-video-desc']:not(:has(video)),",
+        "html.__pchub_clean_ui [data-e2e='video-music']:not(:has(video)), html.__pchub_clean_ui [data-e2e='browse-music']:not(:has(video)),",
+        "html.__pchub_clean_ui [data-e2e='follow-button'], html.__pchub_clean_ui [data-e2e='feed-follow'],",
+        "html.__pchub_clean_ui [data-e2e='like-icon'], html.__pchub_clean_ui [data-e2e='comment-icon'],",
+        "html.__pchub_clean_ui [data-e2e='share-icon'], html.__pchub_clean_ui [data-e2e='undefined-icon'],",
+        "html.__pchub_clean_ui [data-e2e='collect-icon'], html.__pchub_clean_ui [data-e2e='arrow-left'],",
+        "html.__pchub_clean_ui [data-e2e='arrow-right'], html.__pchub_clean_ui [data-e2e='video-author-uniqueid'] {",
+        "  opacity: 0 !important; pointer-events: none !important; transition: opacity 0.12s ease !important;",
+        "}",
+        "html.__pchub_clean_ui video, html.__pchub_clean_ui canvas {",
+        "  opacity: 1 !important; visibility: visible !important;",
+        "}",
         "::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; }"
       ].join("\n");
       root.appendChild(st);
+    } catch (_) {}
+  }
+
+  function containsMainMedia(el) {
+    try {
+      if (!el) return false;
+      var tag = el.tagName;
+      if (tag === "VIDEO" || tag === "CANVAS") return true;
+      if (el.querySelector && (el.querySelector("video") || el.querySelector("canvas"))) return true;
+      if (tag === "IMG") {
+        var r0 = el.getBoundingClientRect();
+        if (r0.width >= 100 || r0.height >= 100 || (el.naturalWidth || 0) >= 160) return true;
+      }
+      var imgs = el.querySelectorAll ? el.querySelectorAll("img") : [];
+      for (var i = 0; i < imgs.length; i++) {
+        var im = imgs[i];
+        var r = im.getBoundingClientRect();
+        if (r.width >= 100 || r.height >= 100 || (im.naturalWidth || 0) >= 160) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function clearAllCleanUiTags() {
+    try {
+      var prev = document.querySelectorAll("[data-pchub-ui='1']");
+      for (var i = 0; i < prev.length; i++) prev[i].removeAttribute("data-pchub-ui");
+    } catch (_) {}
+  }
+
+  // Zero-black-screen overlay tagger: NEVER tags broad card/video wrappers!
+  // 1) Self-heals first: strips data-pchub-ui from any element that now contains <video>/<canvas>/photo <img>.
+  // 2) Only tags compact right-edge action columns (width <= 125px) and compact bottom caption/control bars (height <= 36% vh).
+  function tagCleanUiOverlays() {
+    try {
+      // 1. Self-heal: immediately un-tag anything that holds video/canvas/large photo!
+      var existing = document.querySelectorAll("[data-pchub-ui='1']");
+      for (var e = 0; e < existing.length; e++) {
+        if (containsMainMedia(existing[e])) {
+          existing[e].removeAttribute("data-pchub-ui");
+        }
+      }
+
+      var vw = window.innerWidth || 460;
+      var vh = window.innerHeight || 682;
+
+      // 2. Right-edge action buttons & floating ^/v arrows (narrow column on right edge only!)
+      var rightEls = document.querySelectorAll("button, section, [role='button'], [data-e2e='like-icon'], [data-e2e='undefined-icon'], [data-e2e='collect-icon']");
+      for (var rIdx = 0; rIdx < rightEls.length; rIdx++) {
+        var re = rightEls[rIdx];
+        if (containsMainMedia(re)) continue;
+        var rr = re.getBoundingClientRect();
+        if (rr.width <= 0 || rr.height <= 0) continue;
+        if (rr.left >= vw * 0.72 && rr.width <= 125 && rr.height <= vh * 0.70) {
+          re.setAttribute("data-pchub-ui", "1");
+          var rp = re.parentElement;
+          for (var rup = 0; rup < 3 && rp && rp !== document.body; rup++) {
+            if (containsMainMedia(rp)) break;
+            var rpr = rp.getBoundingClientRect();
+            if (rpr.left >= vw * 0.68 && rpr.width <= 135 && rpr.height <= vh * 0.75) {
+              rp.setAttribute("data-pchub-ui", "1");
+            } else {
+              break;
+            }
+            rp = rp.parentElement;
+          }
+        }
+      }
+
+      // 3. Bottom-36% overlay controls & captions (strictly height <= 36% vh -> can NEVER cover video/photo!)
+      var botAnchors = document.querySelectorAll(
+        "a[href*='/@'], a[href*='/music/'], a[href*='/tag/'], " +
+        "button, [role='button'], [role='switch'], [role='slider'], input"
+      );
+      for (var bIdx = 0; bIdx < botAnchors.length; bIdx++) {
+        var be = botAnchors[bIdx];
+        if (containsMainMedia(be)) continue;
+        var br = be.getBoundingClientRect();
+        if (br.width <= 0 || br.height <= 0) continue;
+        if (br.top >= vh * 0.60 && br.bottom <= vh + 24 && br.height <= vh * 0.34) {
+          be.setAttribute("data-pchub-ui", "1");
+          var bp = be.parentElement;
+          for (var bup = 0; bup < 4 && bp && bp !== document.body; bup++) {
+            if (containsMainMedia(bp)) break;
+            var bpr = bp.getBoundingClientRect();
+            if (bpr.top >= vh * 0.58 && bpr.height <= vh * 0.38) {
+              bp.setAttribute("data-pchub-ui", "1");
+            } else {
+              break;
+            }
+            bp = bp.parentElement;
+          }
+        }
+      }
     } catch (_) {}
   }
 
@@ -657,6 +767,19 @@ const EXT_CONTENT_JS: &str = r##"(function () {
       return;
     }
 
+    if (act === "clean_ui") {
+      cleanUiEnabled = !!cmd.enabled;
+      try {
+        if (document.documentElement) {
+          document.documentElement.classList.toggle("__pchub_clean_ui", cleanUiEnabled);
+        }
+      } catch (_) {}
+      if (cleanUiEnabled) tagCleanUiOverlays();
+      else clearAllCleanUiTags();
+      lastCmd = cleanUiEnabled ? "clean:on" : "clean:off";
+      return;
+    }
+
     if (act === "tap") {
       var w = window.innerWidth || 430;
       var h = window.innerHeight || 768;
@@ -854,6 +977,14 @@ const EXT_CONTENT_JS: &str = r##"(function () {
   function scan() {
     injectCleanStageCss();
     if (tickCount % 4 === 0) hideWhiteLeftSidebar();
+    if (cleanUiEnabled && tickCount % 2 === 0) {
+      try {
+        if (document.documentElement && !document.documentElement.classList.contains("__pchub_clean_ui")) {
+          document.documentElement.classList.add("__pchub_clean_ui");
+        }
+      } catch (_) {}
+      tagCleanUiOverlays();
+    }
     var vids = document.querySelectorAll("video, audio");
     var playing = false;
     for (var i = 0; i < vids.length; i++) {

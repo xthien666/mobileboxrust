@@ -1,4 +1,5 @@
 use crate::audio::{AudioController, AudioState};
+use crate::gesture_v2::GestureV2Bridge;
 use crate::phone::{PhoneBridge, PhoneTelemetryReport};
 use crate::security::{self, PinRateLimiter};
 use crate::tiktok_audio::TikTokAudioStreamer;
@@ -41,6 +42,12 @@ pub struct HubConfig {
     pub kvm_toggle_key: String,
     #[serde(default = "default_true")]
     pub auto_sleep_phone: bool,
+    #[serde(default = "default_true")]
+    pub gesture_v2_enabled: bool,
+    #[serde(default)]
+    pub gesture_invert_vertical: bool,
+    #[serde(default = "default_gesture_source")]
+    pub gesture_source: String,
 }
 
 fn default_true() -> bool {
@@ -49,6 +56,10 @@ fn default_true() -> bool {
 
 fn default_kvm_key() -> String {
     "F9".to_string()
+}
+
+fn default_gesture_source() -> String {
+    "phone_cam".to_string()
 }
 
 impl Default for HubConfig {
@@ -60,6 +71,9 @@ impl Default for HubConfig {
             kvm_edge_slide: false,
             kvm_toggle_key: "F9".to_string(),
             auto_sleep_phone: true,
+            gesture_v2_enabled: true,
+            gesture_invert_vertical: false,
+            gesture_source: "phone_cam".to_string(),
         }
     }
 }
@@ -89,6 +103,7 @@ pub struct AppState {
     pub phone: PhoneBridge,
     pub tiktok: TikTokStreamer,
     pub tiktok_audio: TikTokAudioStreamer,
+    pub gesture_v2: GestureV2Bridge,
     pub config: Arc<Mutex<HubConfig>>,
     pub rate_limiter: PinRateLimiter,
     pub ws_token: String,
@@ -150,6 +165,7 @@ async fn api_auth_middleware(
             | "/api/tiktok/audio"
             | "/api/tiktok/mjpeg"
             | "/api/phone/frame"
+            | "/api/gesture/ws"
     );
     let query_pin = if allow_query_pin {
         extract_query_param(req.uri().query(), "pin")
@@ -214,6 +230,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/phone/rotate", post(route_phone_rotate))
         .route("/api/phone/scrcpy", post(route_phone_scrcpy))
         .route("/api/clipboard", post(route_clipboard_push))
+        .route("/api/gesture/status", get(route_gesture_status))
+        .route("/api/gesture/toggle", post(route_gesture_toggle))
+        .route("/api/gesture/context", post(route_gesture_context))
+        .route("/api/gesture/config", post(route_gesture_config))
+        .route("/api/gesture/ws", get(route_gesture_ws))
+        .route("/api/gesture/debug_frame", post(route_gesture_debug_frame))
         .route("/api/config", get(route_config_get).post(route_config_post))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -409,6 +431,7 @@ struct TikTokInputReq {
     action: String,
     nx: Option<f32>,
     ny: Option<f32>,
+    enabled: Option<bool>,
 }
 
 async fn route_tiktok_input(
@@ -416,7 +439,7 @@ async fn route_tiktok_input(
     Json(body): Json<TikTokInputReq>,
 ) -> Json<serde_json::Value> {
     let act = body.action.as_str();
-    if !matches!(act, "next" | "prev" | "play_pause" | "like" | "mute" | "tap") {
+    if !matches!(act, "next" | "prev" | "play_pause" | "like" | "mute" | "tap" | "clean_ui") {
         return Json(serde_json::json!({ "ok": false, "message": "Unsupported TikTok action" }));
     }
     if act == "next" || act == "prev" {
@@ -426,10 +449,14 @@ async fn route_tiktok_input(
         "action": act,
         "nx": body.nx,
         "ny": body.ny,
+        "enabled": body.enabled,
     })
     .to_string();
     if st.tiktok_audio.send_cmd(cmd_json) {
         return Json(serde_json::json!({ "ok": true, "via": "ws" }));
+    }
+    if act == "clean_ui" {
+        return Json(serde_json::json!({ "ok": false, "via": "no_ext" }));
     }
     let tt = st.tiktok.clone();
     let act_owned = body.action;
@@ -934,4 +961,147 @@ async fn route_config_post(
         "Đã lưu cài đặt!"
     };
     Json(serde_json::json!({ "ok": true, "message": msg }))
+}
+
+// ===== ZONE-3 PHONE-CAM / PC-WEBCAM HAND GESTURE v2.7 ENDPOINTS =====
+async fn route_gesture_status(State(st): State<AppState>) -> Json<serde_json::Value> {
+    let s = st.gesture_v2.get_status();
+    Json(serde_json::json!({
+        "ok": true,
+        "enabled": s.enabled,
+        "running": s.running,
+        "awake": s.awake,
+        "source": s.source,
+        "phone_ws_connected": s.phone_ws_connected,
+        "invert_vertical": s.invert_vertical,
+        "tab": s.tab,
+        "yt_shorts": s.yt_shorts,
+        "fps": s.fps,
+        "frames_rx": s.frames_rx,
+        "infer_ms": s.infer_ms,
+    }))
+}
+
+#[derive(Deserialize)]
+struct GestureToggleReq {
+    enabled: bool,
+}
+
+async fn route_gesture_toggle(
+    State(st): State<AppState>,
+    Json(body): Json<GestureToggleReq>,
+) -> Json<serde_json::Value> {
+    let cfg_path = st.data_dir.join("config.json");
+    if let Ok(mut cfg) = st.config.lock() {
+        cfg.gesture_v2_enabled = body.enabled;
+        save_config(&cfg_path, &cfg);
+    }
+    let g = st.gesture_v2.clone();
+    let en = body.enabled;
+    let res = tokio::task::spawn_blocking(move || {
+        if en {
+            g.start()
+        } else {
+            g.stop();
+            Ok(())
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err("Worker task error".to_string()));
+    match res {
+        Ok(()) => Json(serde_json::json!({ "ok": true, "enabled": en })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "enabled": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct GestureContextReq {
+    tab: String,
+    #[serde(default)]
+    yt_shorts: bool,
+}
+
+async fn route_gesture_context(
+    State(st): State<AppState>,
+    Json(body): Json<GestureContextReq>,
+) -> Json<serde_json::Value> {
+    st.gesture_v2.sync_context(&body.tab, body.yt_shorts);
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct GestureConfigReq {
+    invert_vertical: Option<bool>,
+    source: Option<String>,
+    wake: Option<bool>,
+}
+
+async fn route_gesture_config(
+    State(st): State<AppState>,
+    Json(body): Json<GestureConfigReq>,
+) -> Json<serde_json::Value> {
+    let cfg_path = st.data_dir.join("config.json");
+    if let Some(inv) = body.invert_vertical {
+        st.gesture_v2.set_invert_vertical(inv);
+        if let Ok(mut cfg) = st.config.lock() {
+            cfg.gesture_invert_vertical = inv;
+            save_config(&cfg_path, &cfg);
+        }
+    }
+    if let Some(ref src) = body.source {
+        let g = st.gesture_v2.clone();
+        let src_owned = src.clone();
+        let _ = tokio::task::spawn_blocking(move || g.set_source(&src_owned)).await;
+        let clean = st.gesture_v2.current_source();
+        if let Ok(mut cfg) = st.config.lock() {
+            cfg.gesture_source = clean;
+            save_config(&cfg_path, &cfg);
+        }
+    }
+    if let Some(w) = body.wake {
+        st.gesture_v2.set_wake(w);
+    }
+    Json(serde_json::json!({ "ok": true, "status": st.gesture_v2.get_status() }))
+}
+
+async fn route_gesture_ws(
+    ws: WebSocketUpgrade,
+    State(st): State<AppState>,
+) -> Response {
+    let g = st.gesture_v2.clone();
+    ws.on_upgrade(move |socket| handle_gesture_phone_ws(socket, g))
+}
+
+async fn handle_gesture_phone_ws(mut socket: WebSocket, gesture: GestureV2Bridge) {
+    let gen = gesture.on_phone_ws_connected();
+    while let Some(incoming) = socket.recv().await {
+        match incoming {
+            Ok(WsMessage::Binary(bin)) => {
+                if bin.len() > 4 && bin.len() <= 200 * 1024 {
+                    gesture.push_phone_frame(bin.to_vec());
+                }
+            }
+            Ok(WsMessage::Ping(p)) => {
+                let _ = socket.send(WsMessage::Pong(p)).await;
+            }
+            Ok(WsMessage::Close(_)) | Err(_) => break,
+            _ => {}
+        }
+    }
+    gesture.on_phone_ws_disconnected(gen);
+}
+
+async fn route_gesture_debug_frame(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<AppState>,
+) -> Response {
+    if !addr.ip().is_loopback() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let path = st.gesture_v2.request_debug_frame();
+    Json(serde_json::json!({
+        "ok": true,
+        "path": path.to_string_lossy().to_string()
+    }))
+    .into_response()
 }

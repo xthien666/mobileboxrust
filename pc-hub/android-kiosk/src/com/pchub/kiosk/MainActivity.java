@@ -38,6 +38,7 @@ import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
@@ -90,16 +91,21 @@ public class MainActivity extends Activity {
     private static final int KVM_PORT = 8766;
     private static final String PREFS_NAME = "pchub_kiosk_prefs";
     private static final String PREF_LAN_HOST = "lan_host";
-    private static final String DEFAULT_ZONE3_URL = "https://www.google.com";
+    private static final String DEFAULT_ZONE3_URL = "https://m.youtube.com";
+    private static final String DEFAULT_GOOGLE_URL = "https://www.google.com";
+    private static final int DEFAULT_BRIGHTNESS = 128; // 50% sustained readability target
 
     private LinearLayout splitRoot;
     private WebView webHub;
     private View centerDivider;
     private LinearLayout zone3Pane;
     private WebView webApp;
+    private WebView webGoogle;
+    private boolean webGoogleLoaded = false;
     private FrameLayout zone3Container;
     private EditText urlBar;
     private CursorOverlayView cursorView;
+    private HandOverlayView handOverlayView;
     private FrameLayout standbyOverlay;
     private LinearLayout mediaDeckView;
     private Button mediaTabBtn;
@@ -111,8 +117,9 @@ public class MainActivity extends Activity {
     private boolean mediaDeckVisible = false;
     private boolean mediaIsPlaying = false;
 
-    // 3-Page Swipeable Zone 3 Deck: 0 = Web/YT, 1 = TikTok PC Stream (360x640 over USB), 2 = Media & Cam
+    // 4-Tab Swipeable Zone 3 Deck: 0 = YouTube, 1 = TikTok PC Stream, 2 = Google/Web, 3 = Media & Cam
     private int zone3Page = 0;
+    private volatile boolean zone3YtIsShorts = false;
     private FrameLayout tiktokPage;
     private FrameLayout tiktokFrame;
     private ImageView tiktokStreamView;
@@ -122,6 +129,25 @@ public class MainActivity extends Activity {
     private Thread tiktokStreamThread;
     private volatile HttpURLConnection activeStreamConn = null;
     private Button tiktokAudioBtn;
+    private Button tiktokProxBtn;
+    private Button tiktokZoomBtn;
+    private float tiktokZoomScale = 1.0f;
+    private float tiktokPanX = 0f;
+    private float tiktokPanY = 0f;
+    private boolean tiktokManualCleanUi = false;
+    private boolean tiktokCleanUiActive = false;
+    private ScaleGestureDetector tiktokScaleDetector;
+    private Button toolbarGestureBtn;
+    private TextView gestureToastView;
+    private TextView handPoseBadge;
+    private ProximityGestureEngine proximityEngine;
+    private PhoneCameraStreamer phoneCamStreamer;
+    private volatile boolean shieldEcoPausedCam = false;
+    // Hybrid gesture modes: 2 = Phone Front-Cam -> PC MediaPipe v2.7, 1 = Eco STK3013 (<1mA), 0 = OFF
+    private static final int GESTURE_OFF = 0;
+    private static final int GESTURE_ECO_PROX = 1;
+    private static final int GESTURE_CAMERA = 2;
+    private volatile int gestureMode = GESTURE_CAMERA;
     private volatile boolean tiktokAudioOn = true;
     private final TikTokAudioEngine tiktokAudioEngine = new TikTokAudioEngine();
     private Bitmap tiktokBufA = null;
@@ -166,7 +192,9 @@ public class MainActivity extends Activity {
     private volatile Socket activeKvmSocket = null;
     private Thread kvmThread;
     private Thread telemetryThread;
-    private volatile int lastKnownBrightness = -1;
+    private volatile int lastKnownBrightness = DEFAULT_BRIGHTNESS;
+    private volatile int userTargetBrightness = DEFAULT_BRIGHTNESS;
+    private volatile boolean shieldDimmedBrightness = false;
     private volatile String lastPcClip = "";
     private ClipboardManager clipMgr;
     private ClipboardManager.OnPrimaryClipChangedListener clipListener;
@@ -385,26 +413,47 @@ public class MainActivity extends Activity {
         ));
 
         bar.addView(makeToolBtn("YT", Color.parseColor("#F87171"), Color.parseColor("#FCA5A5"), new View.OnClickListener() {
-            @Override public void onClick(View v) { showTaskManager(false); closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://m.youtube.com"); }
+            @Override public void onClick(View v) {
+                showTaskManager(false);
+                closeEmbeddedCamera();
+                switchZone3Page(0, 1);
+                String u = webApp != null ? webApp.getUrl() : null;
+                if (u == null || u.isEmpty() || "about:blank".equals(u) || !u.toLowerCase().contains("youtube.com")) {
+                    if (webApp != null) webApp.loadUrl(DEFAULT_ZONE3_URL);
+                }
+            }
         }));
         bar.addView(makeToolBtn("Web", Color.parseColor("#38BDF8"), Color.parseColor("#7DD3FC"), new View.OnClickListener() {
-            @Override public void onClick(View v) { showTaskManager(false); closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://www.google.com"); }
+            @Override public void onClick(View v) {
+                showTaskManager(false);
+                closeEmbeddedCamera();
+                switchZone3Page(2, -1);
+            }
         }));
         bar.addView(makeToolBtn("Mess", Color.parseColor("#60A5FA"), Color.parseColor("#93C5FD"), new View.OnClickListener() {
-            @Override public void onClick(View v) { showTaskManager(false); closeEmbeddedCamera(); showMediaDeck(false); loadZone3("https://www.messenger.com"); }
+            @Override public void onClick(View v) {
+                showTaskManager(false);
+                closeEmbeddedCamera();
+                switchZone3Page(2, -1);
+                if (webGoogle != null) {
+                    webGoogleLoaded = true;
+                    webGoogle.loadUrl("https://www.messenger.com");
+                }
+            }
         }));
         bar.addView(makeToolBtn("◁", Color.parseColor("#475569"), Color.parseColor("#E2E8F0"), new View.OnClickListener() {
             @Override public void onClick(View v) {
+                WebView activeWv = getActiveZone3WebView();
                 if (taskManagerVisible) {
                     showTaskManager(false);
                 } else if (cameraVisible) {
                     closeEmbeddedCamera();
-                } else if (zone3Page != 0) {
-                    switchZone3Page(0, 1);
                 } else if (customVideoView != null && customVideoCallback != null) {
                     customVideoCallback.onCustomViewHidden();
-                } else if (webApp.canGoBack()) {
-                    webApp.goBack();
+                } else if ((zone3Page == 0 || zone3Page == 2) && activeWv != null && activeWv.canGoBack()) {
+                    activeWv.goBack();
+                } else if (zone3Page != 0) {
+                    switchZone3Page(0, 1);
                 }
             }
         }));
@@ -413,7 +462,8 @@ public class MainActivity extends Activity {
                 if (zone3Page == 1) {
                     startTikTokPcStream(true);
                 } else {
-                    webApp.reload();
+                    WebView activeWv = getActiveZone3WebView();
+                    if (activeWv != null) activeWv.reload();
                 }
             }
         }));
@@ -453,12 +503,18 @@ public class MainActivity extends Activity {
         });
         bar.addView(urlBar);
 
-        // Quick 1-tap cycle button for Media deck
+        // Whole-Hub AI Hand Gesture toggle button (🖐) right on Top Zone 3 Toolbar!
+        toolbarGestureBtn = makeToolBtn("🖐", Color.parseColor("#38BDF8"), Color.parseColor("#BAE6FD"), new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleGestureModeFromUser(); }
+        });
+        bar.addView(toolbarGestureBtn);
+
+        // Quick 1-tap cycle button for Media deck (Page 3)
         mediaTabBtn = makeToolBtn("♪", Color.parseColor("#C084FC"), Color.parseColor("#E9D5FF"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 showTaskManager(false);
                 closeEmbeddedCamera();
-                switchZone3Page(zone3Page == 2 ? 0 : 2, zone3Page == 2 ? 1 : -1);
+                switchZone3Page(zone3Page == 3 ? 0 : 3, zone3Page == 3 ? 1 : -1);
             }
         });
         bar.addView(mediaTabBtn);
@@ -490,6 +546,17 @@ public class MainActivity extends Activity {
         configureZone3WebView(webApp);
         zone3Container.addView(webApp);
 
+        // Page 2: Dedicated Google/Web WebView (lazy-loaded on first switch, zero reload when switching YT <-> Google!)
+        webGoogle = new WebView(this);
+        webGoogle.setBackgroundColor(Color.parseColor("#040612"));
+        webGoogle.setVisibility(View.GONE);
+        webGoogle.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+        configureZone3WebView(webGoogle);
+        webGoogle.onPause();
+        zone3Container.addView(webGoogle);
+
         // Page 1: True 9:16 TikTok Container strictly inside Zone 3 (NEVER exits PC Hub!)
         tiktokPage = buildTikTok916Page();
         tiktokPage.setVisibility(View.GONE);
@@ -518,11 +585,57 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
+        // Floating Proximity Gesture Feedback Pill inside Zone 3
+        gestureToastView = new TextView(this);
+        gestureToastView.setVisibility(View.GONE);
+        gestureToastView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        gestureToastView.setTypeface(null, Typeface.BOLD);
+        gestureToastView.setTextColor(Color.parseColor("#E0F2FE"));
+        gestureToastView.setGravity(Gravity.CENTER);
+        gestureToastView.setPadding(dp(14), dp(7), dp(14), dp(7));
+        GradientDrawable gtBg = new GradientDrawable();
+        gtBg.setColor(Color.parseColor("#EE0B1228"));
+        gtBg.setCornerRadius(dp(14));
+        gtBg.setStroke(dp(1), Color.parseColor("#38BDF8"));
+        gestureToastView.setBackground(gtBg);
+        FrameLayout.LayoutParams gtLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        gtLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        gtLp.setMargins(0, dp(12), 0, 0);
+        zone3Container.addView(gestureToastView, gtLp);
+
+        // Live subtle 21-keypoint hand pose indicator badge (top-right inside Zone 3)
+        handPoseBadge = new TextView(this);
+        handPoseBadge.setVisibility(View.GONE);
+        handPoseBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        handPoseBadge.setTypeface(null, Typeface.BOLD);
+        handPoseBadge.setTextColor(Color.parseColor("#BAE6FD"));
+        handPoseBadge.setPadding(dp(7), dp(3), dp(7), dp(3));
+        GradientDrawable hpBg = new GradientDrawable();
+        hpBg.setColor(Color.parseColor("#CC071224"));
+        hpBg.setCornerRadius(dp(9));
+        hpBg.setStroke(dp(1), Color.parseColor("#38BDF8"));
+        handPoseBadge.setBackground(hpBg);
+        FrameLayout.LayoutParams hpLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        hpLp.gravity = Gravity.TOP | Gravity.END;
+        hpLp.setMargins(0, dp(6), dp(36), 0);
+        zone3Container.addView(handPoseBadge, hpLp);
+
         zone3Pane.addView(zone3Container);
 
         splitRoot.addView(zone3Pane);
 
         root.addView(splitRoot);
+
+        // ===== ZONE-3 PC WEBCAM HAND CONTROL v2.6 OVERLAY =====
+        handOverlayView = new HandOverlayView(this);
+        handOverlayView.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+        root.addView(handOverlayView);
 
         // ===== TOPMOST 60FPS VIRTUAL PC MOUSE CURSOR OVERLAY =====
         cursorView = new CursorOverlayView(this);
@@ -573,6 +686,8 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         applyImmersiveMode();
+        initSustainedBrightness();
+        initProximityGestureEngine();
 
         loadHubFromIntent(getIntent());
         webApp.loadUrl(DEFAULT_ZONE3_URL);
@@ -704,13 +819,35 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void onPageFinished(WebView view, String url) {
-                if (view == webApp && url != null && url.startsWith("http")) {
-                    if (!urlBar.hasFocus()) {
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                super.doUpdateVisitedHistory(view, url, isReload);
+                if (view == webApp && url != null) {
+                    boolean isShorts = url.toLowerCase().contains("/shorts/");
+                    if (isShorts != zone3YtIsShorts) {
+                        zone3YtIsShorts = isShorts;
+                        syncGestureContextToPc();
+                    }
+                    if (zone3Page == 0 && !urlBar.hasFocus() && url.startsWith("http")) {
                         urlBar.setText(url.replace("https://", "").replace("http://", ""));
                     }
-                    if (url.contains("youtube.com")) {
-                        AdBlocker.injectYouTubeAdBlock(view);
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (url != null && url.startsWith("http")) {
+                    if (view == getActiveZone3WebView() && !urlBar.hasFocus()) {
+                        urlBar.setText(url.replace("https://", "").replace("http://", ""));
+                    }
+                    if (view == webApp) {
+                        boolean isShorts = url.toLowerCase().contains("/shorts/");
+                        if (isShorts != zone3YtIsShorts) {
+                            zone3YtIsShorts = isShorts;
+                            syncGestureContextToPc();
+                        }
+                        if (url.contains("youtube.com")) {
+                            AdBlocker.injectYouTubeAdBlock(view);
+                        }
                     }
                 }
                 applyImmersiveMode();
@@ -820,11 +957,18 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 closeEmbeddedCamera();
-                showMediaDeck(false);
                 if (customVideoView != null && customVideoCallback != null) {
                     customVideoCallback.onCustomViewHidden();
                 }
-                webApp.loadUrl(url);
+                boolean isYt = (url != null && url.toLowerCase().contains("youtube.com"));
+                if (isYt || zone3Page != 2) {
+                    switchZone3Page(0, 1);
+                    if (webApp != null) webApp.loadUrl(url);
+                } else {
+                    switchZone3Page(2, -1);
+                    webGoogleLoaded = true;
+                    if (webGoogle != null) webGoogle.loadUrl(url);
+                }
             }
         });
     }
@@ -889,6 +1033,7 @@ public class MainActivity extends Activity {
                         activeKvmSocket = sock;
                         sock.connect(new InetSocketAddress(host, KVM_PORT), 2000);
                         sock.setTcpNoDelay(true);
+                        syncGestureContextToPc();
                         BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), "UTF-8"));
                         String line;
                         while (kvmRunning && (line = br.readLine()) != null) {
@@ -900,6 +1045,7 @@ public class MainActivity extends Activity {
                         uiHandler.post(new Runnable() {
                             @Override public void run() {
                                 if (cursorView != null) cursorView.hideCursor();
+                                if (handOverlayView != null) handOverlayView.hideAll();
                             }
                         });
                         if (activeKvmSocket == sock) activeKvmSocket = null;
@@ -1141,6 +1287,8 @@ public class MainActivity extends Activity {
                         try {
                             int level = Math.max(2, Math.min(255, Integer.parseInt(rest.trim())));
                             lastKnownBrightness = level;
+                            userTargetBrightness = level;
+                            shieldDimmedBrightness = false;
                             WindowManager.LayoutParams lp = getWindow().getAttributes();
                             lp.screenBrightness = Math.max(0.01f, level / 255.0f);
                             getWindow().setAttributes(lp);
@@ -1209,13 +1357,226 @@ public class MainActivity extends Activity {
                         switchZone3Page(open ? 1 : 0, open ? -1 : 1);
                         break;
                     }
+                    case 'H': { // Zone-3 PC Webcam Hand Control v2.6 stream (H M ... | H E ... | H HIDE)
+                        handleHandV2Kvm(rest);
+                        break;
+                    }
                 }
             }
         });
     }
 
     private WebView getActiveZone3WebView() {
-        return webApp;
+        return (zone3Page == 2 && webGoogle != null) ? webGoogle : webApp;
+    }
+
+    private String getZone3TabName() {
+        if (zone3Page == 1) return "tiktok";
+        if (zone3Page == 2) return "google";
+        if (zone3Page == 3) return "media";
+        return "youtube";
+    }
+
+    private void syncGestureContextToPc() {
+        final String tab = getZone3TabName();
+        final boolean shorts = (zone3Page == 0 && zone3YtIsShorts);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String body = "{\"tab\":" + jsQuote(tab) + ",\"yt_shorts\":" + (shorts ? "true" : "false") + "}";
+                postHubApi("/api/gesture/context", body);
+            }
+        }).start();
+    }
+
+    private void dispatchZone3ShortsSwipe(final boolean goNext) {
+        if (zone3Container == null) return;
+        int[] loc = new int[2];
+        zone3Container.getLocationInWindow(loc);
+        float w = zone3Container.getWidth();
+        float h = zone3Container.getHeight();
+        if (w <= 20f || h <= 20f) return;
+        final float x = loc[0] + w * 0.50f;
+        final float startY = loc[1] + h * (goNext ? 0.78f : 0.24f);
+        final float endY = loc[1] + h * (goNext ? 0.20f : 0.80f);
+        final long downTime = SystemClock.uptimeMillis();
+        mouseDownTime = downTime;
+        dispatchVirtualTouch(MotionEvent.ACTION_DOWN, x, startY);
+        final int steps = 6;
+        for (int i = 1; i <= steps; i++) {
+            final float frac = (float) i / (float) steps;
+            final float curY = startY + (endY - startY) * frac;
+            final boolean isLast = (i == steps);
+            uiHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    mouseDownTime = downTime;
+                    dispatchVirtualTouch(isLast ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE, x, curY);
+                }
+            }, i * 26L);
+        }
+    }
+
+    private void handleHandV2Kvm(String rest) {
+        if (rest == null || rest.isEmpty() || handOverlayView == null || zone3Pane == null) return;
+        if (rest.startsWith("HIDE")) {
+            handOverlayView.hideAll();
+            return;
+        }
+        if (rest.startsWith("CAM ")) {
+            try {
+                int fps = Integer.parseInt(rest.substring(4).trim());
+                if (fps <= 0) {
+                    if (gestureMode == GESTURE_CAMERA) {
+                        gestureMode = GESTURE_OFF;
+                        updateTikTokProxBtnStyle();
+                        updateProximityGestureState();
+                    }
+                } else if (phoneCamStreamer != null) {
+                    phoneCamStreamer.setTargetFps(fps);
+                }
+            } catch (Exception ignored) {}
+            return;
+        }
+        if (zone3Pane.getWidth() > 20 && zone3Pane.getHeight() > 20) {
+            handOverlayView.updateZone3Bounds(zone3Pane.getLeft(), zone3Pane.getTop(), zone3Pane.getWidth(), zone3Pane.getHeight());
+        }
+        if (rest.startsWith("M ")) {
+            if (kvmOnPhone) {
+                handOverlayView.hideAll();
+                return;
+            }
+            String[] p = rest.substring(2).split(" ");
+            if (p.length >= 8) {
+                try {
+                    boolean show = "1".equals(p[0]);
+                    float nx = Float.parseFloat(p[1]);
+                    float ny = Float.parseFloat(p[2]);
+                    boolean fist = "1".equals(p[3]);
+                    String axis = p[4];
+                    boolean awake = "1".equals(p[5]);
+                    int holdPct = Integer.parseInt(p[6]);
+                    int edge = Integer.parseInt(p[7]);
+                    if ((show || awake || holdPct > 0) && phoneCamStreamer != null) {
+                        phoneCamStreamer.notifyHandActivity();
+                    }
+                    handOverlayView.updateState(show, nx, ny, fist, axis, awake, holdPct, edge);
+                } catch (Exception ignored) {}
+            }
+            return;
+        }
+        if (rest.startsWith("E ")) {
+            if (phoneCamStreamer != null) {
+                phoneCamStreamer.notifyHandActivity();
+            }
+            String payload = rest.substring(2);
+            int barIdx = payload.indexOf('|');
+            String cmdPart = barIdx >= 0 ? payload.substring(0, barIdx) : payload;
+            String label = barIdx >= 0 ? payload.substring(barIdx + 1) : "";
+            String[] p = cmdPart.trim().split(" ");
+            if (p.length == 0) return;
+            String action = p[0];
+            String a1 = p.length > 1 ? p[1] : "0";
+            String a2 = p.length > 2 ? p[2] : "0";
+            switch (action) {
+                case "wake":
+                    showGestureToast(label.isEmpty() ? "⚡ Đã đánh thức Ô 3!" : label, "#34D399");
+                    break;
+                case "sleep":
+                    showGestureToast(label.isEmpty() ? "💤 Tự ngủ (15s)" : label, "#818CF8");
+                    break;
+                case "tab_next":
+                    showGestureToast(label.isEmpty() ? "✊ Đổi tab ➔" : label, "#38BDF8");
+                    switchZone3Page((zone3Page + 1) % 4, -1);
+                    break;
+                case "tab_prev":
+                    showGestureToast(label.isEmpty() ? "✊ ⬅ Đổi tab" : label, "#C084FC");
+                    switchZone3Page((zone3Page + 3) % 4, 1);
+                    break;
+                case "tiktok_next":
+                    if (zone3Page == 1) {
+                        showGestureToast(label.isEmpty() ? "▼ TikTok tiếp" : label, "#38BDF8");
+                        sendTikTokPcInput("next", null, null);
+                    }
+                    break;
+                case "tiktok_prev":
+                    if (zone3Page == 1) {
+                        showGestureToast(label.isEmpty() ? "▲ TikTok trước" : label, "#C084FC");
+                        sendTikTokPcInput("prev", null, null);
+                    }
+                    break;
+                case "zoom":
+                    if (zone3Page == 1) {
+                        try {
+                            float sc = Math.max(0.80f, Math.min(2.00f, Float.parseFloat(a1)));
+                            boolean isFinal = "1".equals(a2);
+                            tiktokZoomScale = sc;
+                            if (sc <= 1.02f) {
+                                tiktokManualCleanUi = false;
+                            }
+                            applyTikTokZoomTransform(isFinal);
+                        } catch (Exception ignored) {}
+                    }
+                    break;
+                case "pan":
+                    if (zone3Page == 1 && tiktokZoomScale > 1.05f && tiktokFrame != null) {
+                        try {
+                            float dnx = Float.parseFloat(a1);
+                            float dny = Float.parseFloat(a2);
+                            tiktokPanX += dnx * tiktokFrame.getWidth();
+                            tiktokPanY += dny * tiktokFrame.getHeight();
+                            applyTikTokZoomTransform(false);
+                        } catch (Exception ignored) {}
+                    }
+                    break;
+                case "shorts_next":
+                    if (zone3Page == 0) {
+                        showGestureToast(label.isEmpty() ? "▼ YT Shorts tiếp" : label, "#F472B6");
+                        dispatchZone3ShortsSwipe(true);
+                    }
+                    break;
+                case "shorts_prev":
+                    if (zone3Page == 0) {
+                        showGestureToast(label.isEmpty() ? "▲ YT Shorts trước" : label, "#C084FC");
+                        dispatchZone3ShortsSwipe(false);
+                    }
+                    break;
+                case "media_next":
+                    showGestureToast(label.isEmpty() ? "⏭ Bài tiếp" : label, "#38BDF8");
+                    sendPcActionAsync("media_next");
+                    break;
+                case "media_prev":
+                    showGestureToast(label.isEmpty() ? "⏮ Bài trước" : label, "#C084FC");
+                    sendPcActionAsync("media_prev");
+                    break;
+                case "play_pause":
+                    handleAiGestureEvent("play_pause", 0, label.isEmpty() ? "✊ Dừng / Phát ⏯" : label);
+                    break;
+                case "scroll":
+                    try {
+                        int dy = Integer.parseInt(a1);
+                        WebView activeWv = getActiveZone3WebView();
+                        if ((zone3Page == 0 || zone3Page == 2) && activeWv != null) {
+                            activeWv.evaluateJavascript("window.scrollBy(0," + dy + ");", null);
+                        }
+                    } catch (Exception ignored) {}
+                    break;
+                case "click":
+                    try {
+                        float nx = Math.max(0f, Math.min(1f, Float.parseFloat(a1)));
+                        float ny = Math.max(0f, Math.min(1f, Float.parseFloat(a2)));
+                        final float sx = zone3Pane.getLeft() + nx * zone3Pane.getWidth();
+                        final float sy = zone3Pane.getTop() + ny * zone3Pane.getHeight();
+                        mouseDownTime = SystemClock.uptimeMillis();
+                        dispatchVirtualTouch(MotionEvent.ACTION_DOWN, sx, sy);
+                        uiHandler.postDelayed(new Runnable() {
+                            @Override public void run() {
+                                dispatchVirtualTouch(MotionEvent.ACTION_UP, sx, sy);
+                            }
+                        }, 45L);
+                        if (!label.isEmpty()) showGestureToast(label, "#38BDF8");
+                    } catch (Exception ignored) {}
+                    break;
+            }
+        }
     }
 
     // ===== OPTION B: ULTRA-LIGHT PC -> PHONE 460x640 TIKTOK STREAM PLAYER (ZERO WEBVIEW OVERHEAD!) =====
@@ -1235,8 +1596,8 @@ public class MainActivity extends Activity {
         bg.setCornerRadius(dp(8));
         bg.setStroke(dp(1), borderColor);
         b.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(28), dp(34));
-        lp.setMargins(0, dp(3), 0, dp(3));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(28), dp(26));
+        lp.setMargins(0, dp(2), 0, dp(2));
         b.setLayoutParams(lp);
         b.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -1265,6 +1626,8 @@ public class MainActivity extends Activity {
         // Left/Main Stage: Centered 9:16 Native ImageView (zero Chromium JS, ~300mA phone draw!)
         tiktokFrame = new FrameLayout(this);
         tiktokFrame.setBackgroundColor(Color.parseColor("#040612"));
+        tiktokFrame.setClipChildren(true);
+        tiktokFrame.setClipToPadding(true);
         tiktokFrame.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         tiktokStreamView = new ImageView(this);
@@ -1274,20 +1637,83 @@ public class MainActivity extends Activity {
         tiktokStreamView.setLayoutParams(new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ));
+
+        tiktokScaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScale(ScaleGestureDetector detector) {
+                float factor = detector.getScaleFactor();
+                if (Float.isNaN(factor) || Float.isInfinite(factor)) return false;
+                float next = tiktokZoomScale * factor;
+                if (next < 0.80f) next = 0.80f;
+                if (next > 2.00f) next = 2.00f;
+                if (Math.abs(next - 1.00f) < 0.025f) next = 1.00f;
+                tiktokZoomScale = next;
+                applyTikTokZoomTransform(false);
+                return true;
+            }
+            @Override
+            public void onScaleEnd(ScaleGestureDetector detector) {
+                applyTikTokZoomTransform(true);
+            }
+        });
+
         tiktokStreamView.setOnTouchListener(new View.OnTouchListener() {
             private float sx = 0f, sy = 0f;
+            private float lastRawX = 0f, lastRawY = 0f;
+            private boolean wasMultiTouch = false;
+            private boolean panned = false;
+
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
                 if (!tiktokStreamRunning) return false;
+                if (tiktokScaleDetector != null) {
+                    tiktokScaleDetector.onTouchEvent(ev);
+                }
+                int ptrs = ev.getPointerCount();
+                if (ptrs >= 2 || (tiktokScaleDetector != null && tiktokScaleDetector.isInProgress()) || tiktokZoomScale > 1.05f) {
+                    if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+                }
                 switch (ev.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        sx = ev.getX();
-                        sy = ev.getY();
+                        sx = ev.getRawX();
+                        sy = ev.getRawY();
+                        lastRawX = sx;
+                        lastRawY = sy;
+                        wasMultiTouch = false;
+                        panned = false;
+                        return true;
+                    case MotionEvent.ACTION_POINTER_DOWN:
+                        wasMultiTouch = true;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        if (ptrs >= 2) {
+                            wasMultiTouch = true;
+                            return true;
+                        }
+                        if (!wasMultiTouch && tiktokZoomScale > 1.05f) {
+                            float mdx = ev.getRawX() - lastRawX;
+                            float mdy = ev.getRawY() - lastRawY;
+                            if (Math.abs(ev.getRawX() - sx) > dp(6) || Math.abs(ev.getRawY() - sy) > dp(6)) {
+                                panned = true;
+                            }
+                            lastRawX = ev.getRawX();
+                            lastRawY = ev.getRawY();
+                            tiktokPanX += mdx;
+                            tiktokPanY += mdy;
+                            applyTikTokZoomTransform(false);
+                            return true;
+                        }
                         return true;
                     case MotionEvent.ACTION_UP:
-                        float dx = ev.getX() - sx;
-                        float dy = ev.getY() - sy;
-                        if (Math.abs(dy) > dp(42) && Math.abs(dy) > Math.abs(dx) * 1.4f) {
+                    case MotionEvent.ACTION_CANCEL:
+                        if (wasMultiTouch || panned) {
+                            wasMultiTouch = false;
+                            panned = false;
+                            return true;
+                        }
+                        float dx = ev.getRawX() - sx;
+                        float dy = ev.getRawY() - sy;
+                        if (tiktokZoomScale <= 1.08f && Math.abs(dy) > dp(42) && Math.abs(dy) > Math.abs(dx) * 1.4f) {
                             sendTikTokPcInput(dy < 0 ? "next" : "prev", null, null);
                             return true;
                         }
@@ -1298,12 +1724,15 @@ public class MainActivity extends Activity {
                                 sendTikTokPcInput("like", null, null);
                             } else {
                                 lastTapTikTokMs = now;
-                                // Map tap point directly inside full-bleed CENTER_CROP view (0..1)
-                                float vw = Math.max(1f, v.getWidth());
-                                float vh = Math.max(1f, v.getHeight());
-                                float nx = Math.max(0.02f, Math.min(0.98f, ev.getX() / vw));
-                                float ny = Math.max(0.02f, Math.min(0.98f, ev.getY() / vh));
-                                sendTikTokPcInput("tap", nx, ny);
+                                if (tiktokCleanUiActive || tiktokZoomScale > 1.05f) {
+                                    sendTikTokPcInput("play_pause", null, null);
+                                } else {
+                                    float vw = Math.max(1f, v.getWidth());
+                                    float vh = Math.max(1f, v.getHeight());
+                                    float nx = Math.max(0.02f, Math.min(0.98f, ev.getX() / vw));
+                                    float ny = Math.max(0.02f, Math.min(0.98f, ev.getY() / vh));
+                                    sendTikTokPcInput("tap", nx, ny);
+                                }
                             }
                             return true;
                         }
@@ -1333,7 +1762,7 @@ public class MainActivity extends Activity {
         tiktokIdleOverlay.addView(head);
 
         TextView sub = new TextView(this);
-        sub.setText("Stream 360×640 qua USB từ Brave PC\nMượt • Chặn QC • Mát máy 24/7");
+        sub.setText("Stream 360×640 qua USB từ Brave PC\nMượt • Chặn QC • Mát máy 24/7\n🖐 Dựng 0.4s: Đánh thức • ✊ Nắm–bung: Phát/Dừng\n✊ Kéo dọc: Lướt video liên tục • ✊ Kéo ngang: Đổi 4 tab");
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
         sub.setTextColor(Color.parseColor("#94A3B8"));
         sub.setGravity(Gravity.CENTER);
@@ -1387,6 +1816,16 @@ public class MainActivity extends Activity {
         rail.addView(makeStreamRailBtn("♥", Color.parseColor("#F472B6"), Color.parseColor("#FBCFE8"), new View.OnClickListener() {
             @Override public void onClick(View v) { sendTikTokPcInput("like", null, null); }
         }));
+        tiktokZoomBtn = makeStreamRailBtn("🔍", Color.parseColor("#38BDF8"), Color.parseColor("#BAE6FD"), new View.OnClickListener() {
+            @Override public void onClick(View v) { cycleTikTokZoomCleanMode(); }
+        });
+        updateTikTokZoomBtnStyle();
+        rail.addView(tiktokZoomBtn);
+        tiktokProxBtn = makeStreamRailBtn("🖐", Color.parseColor("#38BDF8"), Color.parseColor("#BAE6FD"), new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleGestureModeFromUser(); }
+        });
+        updateTikTokProxBtnStyle();
+        rail.addView(tiktokProxBtn);
         tiktokAudioBtn = makeStreamRailBtn("♪", Color.parseColor("#34D399"), Color.parseColor("#A7F3D0"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 tiktokAudioOn = !tiktokAudioOn;
@@ -1504,6 +1943,134 @@ public class MainActivity extends Activity {
         if (tiktokAudioOn) {
             startTikTokAudioLoop();
         }
+        if (tiktokCleanUiActive) {
+            uiHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (tiktokStreamRunning && tiktokCleanUiActive) {
+                        sendTikTokCleanUi(true);
+                    }
+                }
+            }, 2200L);
+        }
+    }
+
+    private void cycleTikTokZoomCleanMode() {
+        // 5-step cycle matching gesture notches: Normal 1.0x -> Clean 1.0x -> 1.25x -> 1.50x -> 2.00x -> Normal 1.0x
+        if (!tiktokCleanUiActive && Math.abs(tiktokZoomScale - 1.0f) < 0.05f) {
+            tiktokManualCleanUi = true;
+            tiktokZoomScale = 1.0f;
+            tiktokPanX = 0f;
+            tiktokPanY = 0f;
+            applyTikTokZoomTransform(true);
+        } else if (tiktokCleanUiActive && tiktokZoomScale < 1.15f) {
+            tiktokManualCleanUi = true;
+            tiktokZoomScale = 1.25f;
+            tiktokPanX = 0f;
+            tiktokPanY = 0f;
+            applyTikTokZoomTransform(true);
+        } else if (tiktokZoomScale >= 1.15f && tiktokZoomScale < 1.40f) {
+            tiktokManualCleanUi = true;
+            tiktokZoomScale = 1.50f;
+            tiktokPanX = 0f;
+            tiktokPanY = 0f;
+            applyTikTokZoomTransform(true);
+        } else if (tiktokZoomScale >= 1.40f && tiktokZoomScale < 1.85f) {
+            tiktokManualCleanUi = true;
+            tiktokZoomScale = 2.00f;
+            tiktokPanX = 0f;
+            tiktokPanY = 0f;
+            applyTikTokZoomTransform(true);
+        } else {
+            tiktokManualCleanUi = false;
+            tiktokZoomScale = 1.0f;
+            tiktokPanX = 0f;
+            tiktokPanY = 0f;
+            applyTikTokZoomTransform(true);
+        }
+    }
+
+    private void applyTikTokZoomTransform(boolean showToast) {
+        if (tiktokStreamView == null || tiktokFrame == null) return;
+        float s = Math.max(0.80f, Math.min(2.00f, tiktokZoomScale));
+        tiktokZoomScale = s;
+        float fw = Math.max(1f, tiktokFrame.getWidth());
+        float fh = Math.max(1f, tiktokFrame.getHeight());
+        if (s <= 1.01f) {
+            tiktokPanX = 0f;
+            tiktokPanY = 0f;
+        } else {
+            float maxX = fw * (s - 1.0f) * 0.5f;
+            float maxY = fh * (s - 1.0f) * 0.5f;
+            tiktokPanX = Math.max(-maxX, Math.min(maxX, tiktokPanX));
+            tiktokPanY = Math.max(-maxY, Math.min(maxY, tiktokPanY));
+        }
+        tiktokStreamView.setScaleX(s);
+        tiktokStreamView.setScaleY(s);
+        tiktokStreamView.setTranslationX(tiktokPanX);
+        tiktokStreamView.setTranslationY(tiktokPanY);
+
+        boolean wantClean = tiktokManualCleanUi || (s > 1.05f);
+        if (wantClean != tiktokCleanUiActive) {
+            tiktokCleanUiActive = wantClean;
+            sendTikTokCleanUi(wantClean);
+        }
+        updateTikTokZoomBtnStyle();
+
+        if (showToast) {
+            String msg;
+            String color;
+            if (Math.abs(s - 1.0f) < 0.03f) {
+                msg = tiktokCleanUiActive ? "✦ Xem sạch 1.0× • Đã ẩn tiêu đề & cột tim" : "🔍 Mặc định 1.0× • Hiện tiêu đề";
+                color = tiktokCleanUiActive ? "#34D399" : "#38BDF8";
+            } else if (s > 1.05f) {
+                msg = String.format(Locale.US, "🔍 Phóng to %.2f× • Ẩn tiêu đề & cột tim", s);
+                color = "#F472B6";
+            } else {
+                msg = String.format(Locale.US, "🔍 Thu nhỏ %.2f×", s);
+                color = "#BAE6FD";
+            }
+            showGestureToast(msg, color);
+        }
+    }
+
+    private void updateTikTokZoomBtnStyle() {
+        if (tiktokZoomBtn == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(8));
+        if (tiktokZoomScale > 1.05f) {
+            tiktokZoomBtn.setText(String.format(Locale.US, "%.1f×", tiktokZoomScale));
+            tiktokZoomBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+            tiktokZoomBtn.setTextColor(Color.parseColor("#FBCFE8"));
+            bg.setColor(Color.parseColor("#3B0D2C"));
+            bg.setStroke(dp(1), Color.parseColor("#F472B6"));
+        } else if (tiktokZoomScale < 0.96f) {
+            tiktokZoomBtn.setText(String.format(Locale.US, "%.1f×", tiktokZoomScale));
+            tiktokZoomBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+            tiktokZoomBtn.setTextColor(Color.parseColor("#BAE6FD"));
+            bg.setColor(Color.parseColor("#0C2744"));
+            bg.setStroke(dp(1), Color.parseColor("#38BDF8"));
+        } else if (tiktokCleanUiActive) {
+            tiktokZoomBtn.setText("✦");
+            tiktokZoomBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tiktokZoomBtn.setTextColor(Color.parseColor("#A7F3D0"));
+            bg.setColor(Color.parseColor("#0D2B26"));
+            bg.setStroke(dp(1), Color.parseColor("#34D399"));
+        } else {
+            tiktokZoomBtn.setText("🔍");
+            tiktokZoomBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            tiktokZoomBtn.setTextColor(Color.parseColor("#BAE6FD"));
+            bg.setColor(Color.parseColor("#111936"));
+            bg.setStroke(dp(1), Color.parseColor("#38BDF8"));
+        }
+        tiktokZoomBtn.setBackground(bg);
+    }
+
+    private void sendTikTokCleanUi(final boolean enabled) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                postHubApi("/api/tiktok/input", enabled ? "{\"action\":\"clean_ui\",\"enabled\":true}" : "{\"action\":\"clean_ui\",\"enabled\":false}");
+            }
+        }).start();
     }
 
     private void updateTikTokAudioBtnStyle() {
@@ -1515,6 +2082,286 @@ public class MainActivity extends Activity {
         bg.setCornerRadius(dp(8));
         bg.setStroke(dp(1), tiktokAudioOn ? Color.parseColor("#34D399") : Color.parseColor("#475569"));
         tiktokAudioBtn.setBackground(bg);
+    }
+
+    private void toggleGestureModeFromUser() {
+        final boolean enable = (gestureMode != GESTURE_CAMERA);
+        shieldEcoPausedCam = false;
+        gestureMode = enable ? GESTURE_CAMERA : GESTURE_OFF;
+        if (handOverlayView != null) {
+            handOverlayView.setPcEnabled(enable);
+        }
+        showGestureToast(
+            enable ? "🖐 Camera ĐT cử chỉ (Ô 3): BẬT" : "🖐 Camera ĐT cử chỉ: TẮT (0mA / 0% PC)",
+            enable ? "#38BDF8" : "#94A3B8"
+        );
+        updateTikTokProxBtnStyle();
+        updateProximityGestureState();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                postHubApi("/api/gesture/toggle", enable ? "{\"enabled\":true}" : "{\"enabled\":false}");
+                if (enable) {
+                    syncGestureContextToPc();
+                }
+            }
+        }).start();
+    }
+
+    private void applyGestureBtnLook(Button btn) {
+        if (btn == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(8));
+        if (gestureMode == GESTURE_CAMERA) {
+            btn.setText("🖐");
+            btn.setTextColor(Color.parseColor("#BAE6FD"));
+            bg.setColor(Color.parseColor("#0C2744"));
+            bg.setStroke(dp(1), Color.parseColor("#38BDF8"));
+        } else if (gestureMode == GESTURE_ECO_PROX) {
+            btn.setText("☾🖐");
+            btn.setTextColor(Color.parseColor("#FDE68A"));
+            bg.setColor(Color.parseColor("#271F0A"));
+            bg.setStroke(dp(1), Color.parseColor("#F59E0B"));
+        } else {
+            btn.setText("×🖐");
+            btn.setTextColor(Color.parseColor("#64748B"));
+            bg.setColor(Color.parseColor("#111936"));
+            bg.setStroke(dp(1), Color.parseColor("#475569"));
+        }
+        btn.setBackground(bg);
+    }
+
+    private void updateTikTokProxBtnStyle() {
+        applyGestureBtnLook(tiktokProxBtn);
+        applyGestureBtnLook(toolbarGestureBtn);
+        if (gestureMode != GESTURE_CAMERA && handPoseBadge != null) {
+            handPoseBadge.setVisibility(View.GONE);
+        }
+    }
+
+    private final Runnable hideGestureToastRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (gestureToastView != null) {
+                gestureToastView.animate().alpha(0f).setDuration(180).withEndAction(new Runnable() {
+                    @Override public void run() {
+                        if (gestureToastView != null) gestureToastView.setVisibility(View.GONE);
+                    }
+                }).start();
+            }
+        }
+    };
+
+    private void showGestureToast(final String text, final String accentHex) {
+        if (gestureToastView == null) return;
+        uiHandler.post(new Runnable() {
+            @Override public void run() {
+                uiHandler.removeCallbacks(hideGestureToastRunnable);
+                gestureToastView.animate().cancel();
+                gestureToastView.setText(text);
+                int accent = Color.parseColor(accentHex);
+                gestureToastView.setTextColor(accent);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(Color.parseColor("#EE0B1228"));
+                bg.setCornerRadius(dp(14));
+                bg.setStroke(dp(1), accent);
+                gestureToastView.setBackground(bg);
+                gestureToastView.setAlpha(1f);
+                gestureToastView.setVisibility(View.VISIBLE);
+                gestureToastView.bringToFront();
+                uiHandler.postDelayed(hideGestureToastRunnable, 750L);
+            }
+        });
+    }
+
+    private void initSustainedBrightness() {
+        int sysB = DEFAULT_BRIGHTNESS;
+        try {
+            sysB = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, DEFAULT_BRIGHTNESS);
+        } catch (Exception ignored) {}
+        // Hold at least 50% (128/255) on launch so previous aggressive dim doesn't leave screen too dark
+        int startB = Math.max(DEFAULT_BRIGHTNESS, Math.min(255, sysB));
+        lastKnownBrightness = startB;
+        userTargetBrightness = startB;
+        shieldDimmedBrightness = false;
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.screenBrightness = Math.max(0.05f, startB / 255.0f);
+        getWindow().setAttributes(lp);
+    }
+
+    private void toggleZone3WebPlayPause() {
+        WebView targetWv = getActiveZone3WebView();
+        if (targetWv == null) {
+            sendPcActionAsync("media_play_pause");
+            return;
+        }
+        String js = "(function(){"
+            + "var v=document.querySelector('video');"
+            + "if(v){if(v.paused){v.play().catch(function(){});return 'play';}else{v.pause();return 'pause';}}"
+            + "var b=document.querySelector('.ytp-play-button,button[aria-label*=\"Play\"],button[aria-label*=\"Pause\"]');"
+            + "if(b){b.click();return 'btn';}"
+            + "return 'none';})();";
+        targetWv.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                if (value == null || value.contains("none")) {
+                    sendPcActionAsync("media_play_pause");
+                }
+            }
+        });
+    }
+
+    private void handleAiGestureEvent(String event, int value, String label) {
+        if (event == null || event.isEmpty()) return;
+        switch (event) {
+            case "scroll":
+                if (zone3Page == 0 && webApp != null) {
+                    webApp.evaluateJavascript(
+                        "(function(){try{window.scrollBy({top:" + value + ",behavior:'smooth'});}catch(e){window.scrollBy(0," + value + ");}})();",
+                        null
+                    );
+                }
+                break;
+            case "page_next":
+                showGestureToast(label.isEmpty() ? "☝️ Trang tiếp ➔" : label, "#38BDF8");
+                switchZone3Page((zone3Page + 1) % 3, -1);
+                break;
+            case "page_prev":
+                showGestureToast(label.isEmpty() ? "☝️ ⬅ Trang trước" : label, "#C084FC");
+                switchZone3Page((zone3Page + 2) % 3, 1);
+                break;
+            case "tiktok_next":
+                showGestureToast(label.isEmpty() ? "▼ Tiếp theo" : label, "#38BDF8");
+                sendTikTokPcInput("next", null, null);
+                break;
+            case "tiktok_prev":
+                showGestureToast(label.isEmpty() ? "▲ Video trước" : label, "#C084FC");
+                sendTikTokPcInput("prev", null, null);
+                break;
+            case "tiktok_like":
+                showGestureToast(label.isEmpty() ? "✌️ Thả tim ♥" : label, "#F472B6");
+                sendTikTokPcInput("like", null, null);
+                break;
+            case "tiktok_mute":
+                tiktokAudioOn = !tiktokAudioOn;
+                updateTikTokAudioBtnStyle();
+                if (tiktokAudioOn && tiktokStreamRunning) startTikTokAudioLoop();
+                else stopTikTokAudioLoop();
+                showGestureToast(tiktokAudioOn ? "✊ Bật tiếng TikTok ♪" : "✊ Tắt tiếng TikTok ×♪", "#F59E0B");
+                break;
+            case "play_pause":
+                showGestureToast(label.isEmpty() ? "✊ Dừng / Phát ⏯" : label, "#34D399");
+                if (zone3Page == 1) {
+                    sendTikTokPcInput("play_pause", null, null);
+                } else if (zone3Page == 0 || zone3Page == 2) {
+                    toggleZone3WebPlayPause();
+                } else {
+                    mediaIsPlaying = !mediaIsPlaying;
+                    if (mediaPlayBtn != null) mediaPlayBtn.setText(mediaIsPlaying ? "❚❚" : "▶");
+                    sendPcActionAsync("media_play_pause");
+                }
+                break;
+            case "media_next":
+                showGestureToast(label.isEmpty() ? "⏭ Bài tiếp" : label, "#38BDF8");
+                sendPcActionAsync("media_next");
+                break;
+            case "media_prev":
+                showGestureToast(label.isEmpty() ? "⏮ Bài trước" : label, "#C084FC");
+                sendPcActionAsync("media_prev");
+                break;
+            case "web_back":
+                if (zone3Page == 0 && webApp != null && webApp.canGoBack()) {
+                    showGestureToast(label.isEmpty() ? "✌️ Quay lại ◁" : label, "#C084FC");
+                    webApp.goBack();
+                }
+                break;
+            case "web_reload":
+                if (zone3Page == 0 && webApp != null) {
+                    showGestureToast(label.isEmpty() ? "👍 Tải lại trang ↻" : label, "#38BDF8");
+                    webApp.reload();
+                }
+                break;
+            case "vol_delta":
+            case "pc_mute":
+                // Already executed directly inside pc-hub.exe CoreAudio COM; display live confirmation pill
+                if (!label.isEmpty()) {
+                    showGestureToast(label, "#34D399");
+                }
+                break;
+        }
+    }
+
+    private void initProximityGestureEngine() {
+        // Zone-3 Hand Control v2.7: Phone Front Camera (320x240, adaptive 4 FPS sleep / 15 FPS awake)
+        // streams over persistent USB WebSocket to PC MediaPipe (0% AI CPU on Snapdragon 617!).
+        // STK3013 proximity (< 1 mA) stays ready as zero-power dark-room / low-voltage fallback.
+        proximityEngine = new ProximityGestureEngine(this, uiHandler, new ProximityGestureEngine.Listener() {
+            @Override public void onSingleWave() {
+                if (zone3Page == 1) handleAiGestureEvent("tiktok_next", 0, "🌙 STK3013 • Video tiếp ▼");
+                else if (zone3Page == 3) handleAiGestureEvent("media_next", 0, "🌙 STK3013 • Bài tiếp ⏭");
+                else handleAiGestureEvent("scroll", 380, "🌙 STK3013 • Cuộn xuống");
+            }
+            @Override public void onHoldCover() {
+                handleAiGestureEvent("play_pause", 0, "🌙 STK3013 • Dừng / Phát ⏯");
+            }
+        });
+        phoneCamStreamer = new PhoneCameraStreamer(this, uiHandler, new PhoneCameraStreamer.Listener() {
+            @Override public void onDarkRoomFallback() {
+                if (gestureMode == GESTURE_CAMERA) {
+                    gestureMode = GESTURE_ECO_PROX;
+                    updateTikTokProxBtnStyle();
+                    updateProximityGestureState();
+                    showGestureToast("🌙 Phòng tối — chuyển STK3013 (<1mA, bấm 🖐 để bật Cam)", "#FDE68A");
+                }
+            }
+            @Override public void onIdleDeepSleep() {
+                if (gestureMode == GESTURE_CAMERA) {
+                    gestureMode = GESTURE_ECO_PROX;
+                    updateTikTokProxBtnStyle();
+                    updateProximityGestureState();
+                    showGestureToast("💤 5 phút nghỉ — tắt Cam về 0mA (bấm 🖐 để bật lại)", "#818CF8");
+                }
+            }
+            @Override public void onCameraError(String msg) {
+                if (gestureMode == GESTURE_CAMERA) {
+                    gestureMode = GESTURE_ECO_PROX;
+                    updateTikTokProxBtnStyle();
+                    updateProximityGestureState();
+                    showGestureToast("⚠ Cam ĐT bận — dùng tạm STK3013 (<1mA)", "#F59E0B");
+                }
+            }
+        });
+        updateTikTokProxBtnStyle();
+        updateProximityGestureState();
+    }
+
+    private void updateProximityGestureState() {
+        boolean inStandby = (standbyOverlay != null && standbyOverlay.getVisibility() == View.VISIBLE);
+        boolean hubReady = !cameraVisible && !taskManagerVisible && !inStandby;
+
+        boolean runPhoneCam = hubReady && (gestureMode == GESTURE_CAMERA)
+            && phoneCamStreamer != null && phoneCamStreamer.isAvailable();
+        if (phoneCamStreamer != null) {
+            if (runPhoneCam) {
+                phoneCamStreamer.setEndpoint(KVM_HOST_USB, HUB_PORT);
+                phoneCamStreamer.start();
+            } else {
+                phoneCamStreamer.stopAsync();
+            }
+        }
+        if (handOverlayView != null) {
+            handOverlayView.setPcEnabled(gestureMode == GESTURE_CAMERA && hubReady);
+        }
+
+        // Only run STK3013 proximity fallback in ECO_PROX mode (OFF when Phone-Cam v2.7 is active!)
+        boolean runProx = hubReady && (gestureMode == GESTURE_ECO_PROX)
+            && proximityEngine != null && proximityEngine.isAvailable();
+        if (proximityEngine != null) {
+            if (runProx) proximityEngine.start();
+            else proximityEngine.stop();
+        }
+        if (handPoseBadge != null) {
+            handPoseBadge.setVisibility(View.GONE);
+        }
     }
 
     private void startTikTokAudioLoop() {
@@ -1561,6 +2408,16 @@ public class MainActivity extends Activity {
     private void sendTikTokPcInput(final String action, final Float nx, final Float ny) {
         if ("next".equals(action) || "prev".equals(action)) {
             tiktokAudioEngine.requestFlush();
+            // Re-center pan on new video while preserving current Zoom notch & Clean Mode!
+            if (tiktokPanX != 0f || tiktokPanY != 0f) {
+                uiHandler.post(new Runnable() {
+                    @Override public void run() {
+                        tiktokPanX = 0f;
+                        tiktokPanY = 0f;
+                        applyTikTokZoomTransform(false);
+                    }
+                });
+            }
         }
         new Thread(new Runnable() {
             @Override public void run() {
@@ -1585,29 +2442,35 @@ public class MainActivity extends Activity {
 
     private void updateStripIndicators() {
         if (mediaTabBtn != null) {
-            mediaTabBtn.setText(zone3Page == 2 ? "Web" : (mediaIsPlaying ? "▶" : "♪"));
+            mediaTabBtn.setText(zone3Page == 3 ? "YT" : (mediaIsPlaying ? "▶" : "♪"));
         }
     }
 
     private void switchZone3Page(int targetPage, int slideDir) {
-        if (targetPage < 0 || targetPage > 2) return;
+        if (targetPage < 0 || targetPage > 3) return;
         showTaskManager(false);
         zone3Page = targetPage;
-        mediaDeckVisible = (targetPage == 2);
+        mediaDeckVisible = (targetPage == 3);
         int w = zone3Container != null ? zone3Container.getWidth() : dp(280);
         if (w <= 0) w = dp(280);
         float startX = (slideDir < 0) ? (w * 0.25f) : (-w * 0.25f);
 
+        // Page 0: YouTube WebView
         if (webApp != null) {
             if (targetPage == 0) {
                 webApp.setVisibility(View.VISIBLE);
                 webApp.onResume();
+                String u = webApp.getUrl();
+                if (u != null && u.startsWith("http") && !urlBar.hasFocus()) {
+                    urlBar.setText(u.replace("https://", "").replace("http://", ""));
+                }
             } else {
                 pauseWebViewMedia(webApp);
                 webApp.onPause();
                 webApp.setVisibility(View.GONE);
             }
         }
+        // Page 1: TikTok PC Stream (9:16)
         if (tiktokPage != null) {
             if (targetPage == 1) {
                 tiktokPage.setVisibility(View.VISIBLE);
@@ -1620,8 +2483,28 @@ public class MainActivity extends Activity {
                 tiktokPage.setVisibility(View.GONE);
             }
         }
-        if (mediaDeckView != null) {
+        // Page 2: Dedicated Google/Web WebView (lazy-loaded once, preserved when switching tabs!)
+        if (webGoogle != null) {
             if (targetPage == 2) {
+                webGoogle.setVisibility(View.VISIBLE);
+                webGoogle.onResume();
+                if (!webGoogleLoaded) {
+                    webGoogleLoaded = true;
+                    webGoogle.loadUrl(DEFAULT_GOOGLE_URL);
+                }
+                String gu = webGoogle.getUrl();
+                if (gu != null && gu.startsWith("http") && !urlBar.hasFocus()) {
+                    urlBar.setText(gu.replace("https://", "").replace("http://", ""));
+                }
+            } else {
+                pauseWebViewMedia(webGoogle);
+                webGoogle.onPause();
+                webGoogle.setVisibility(View.GONE);
+            }
+        }
+        // Page 3: Media & Camera Deck
+        if (mediaDeckView != null) {
+            if (targetPage == 3) {
                 mediaDeckView.setVisibility(View.VISIBLE);
                 mediaDeckView.setTranslationX(startX);
                 mediaDeckView.setAlpha(0f);
@@ -1631,6 +2514,8 @@ public class MainActivity extends Activity {
             }
         }
         updateStripIndicators();
+        updateProximityGestureState();
+        syncGestureContextToPc();
     }
 
     // ===== MULTITASKING / BACKGROUND TASK MANAGER INSIDE ZONE 3 =====
@@ -1782,6 +2667,7 @@ public class MainActivity extends Activity {
         } else {
             taskManagerPane.setVisibility(View.GONE);
         }
+        updateProximityGestureState();
     }
 
     private void updatePhoneRamBar() {
@@ -2190,7 +3076,7 @@ public class MainActivity extends Activity {
     }
 
     private void showMediaDeck(boolean show) {
-        switchZone3Page(show ? 2 : 0, show ? -1 : 1);
+        switchZone3Page(show ? 3 : 0, show ? -1 : 1);
     }
 
     private void updateMediaDeckUi(boolean active, boolean playing, String app, String title, String artist) {
@@ -2356,7 +3242,12 @@ public class MainActivity extends Activity {
         if (cameraPane == null) return;
         ensureCameraThread();
         boolean wasVisible = cameraVisible;
+        // Ensure gesture phone-camera releases hardware synchronously BEFORE opening Embedded Camera!
+        if (phoneCamStreamer != null && phoneCamStreamer.isRunning()) {
+            phoneCamStreamer.stopBlocking();
+        }
         cameraVisible = true;
+        updateProximityGestureState();
         cameraPane.setVisibility(View.VISIBLE);
         cameraPane.bringToFront();
         SurfaceTexture st = cameraTexture.isAvailable() ? cameraTexture.getSurfaceTexture() : pendingSurface;
@@ -2371,6 +3262,7 @@ public class MainActivity extends Activity {
             return;
         }
         cameraVisible = false;
+        updateProximityGestureState();
         ensureCameraThread();
         cameraHandler.removeCallbacksAndMessages(null);
         // Detach & release camera cleanly on background thread BEFORE setting TextureView GONE!
@@ -2648,11 +3540,11 @@ public class MainActivity extends Activity {
                         if (Math.abs(dx) > Math.abs(dy) * 1.8f && Math.abs(dx) > dp(62)) {
                             handledSwipe = true;
                             if (dx < 0) {
-                                // Swipe Left -> Next task (0: Web -> 1: TikTok 9:16 -> 2: Media -> 0)
-                                switchZone3Page((zone3Page + 1) % 3, -1);
+                                // Swipe Left -> Next tab (0: YT -> 1: TikTok -> 2: Google -> 3: Media -> 0)
+                                switchZone3Page((zone3Page + 1) % 4, -1);
                             } else {
-                                // Swipe Right -> Prev task (0: Web -> 2: Media -> 1: TikTok 9:16 -> 0)
-                                switchZone3Page((zone3Page + 2) % 3, 1);
+                                // Swipe Right -> Prev tab
+                                switchZone3Page((zone3Page + 3) % 4, 1);
                             }
                             return true;
                         }
@@ -2667,17 +3559,22 @@ public class MainActivity extends Activity {
         if (standbyOverlay == null) return;
         WindowManager.LayoutParams lp = getWindow().getAttributes();
         if (dim) {
+            if (phoneCamStreamer != null && phoneCamStreamer.isRunning()) {
+                phoneCamStreamer.stopBlocking();
+            }
             closeEmbeddedCamera();
             standbyOverlay.setVisibility(View.VISIBLE);
             lp.screenBrightness = 0.01f;
         } else {
             standbyOverlay.setVisibility(View.GONE);
-            lp.screenBrightness = lastKnownBrightness >= 2
-                ? Math.max(0.01f, lastKnownBrightness / 255.0f)
-                : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+            int restoreB = userTargetBrightness >= 2 ? userTargetBrightness : DEFAULT_BRIGHTNESS;
+            lastKnownBrightness = restoreB;
+            shieldDimmedBrightness = false;
+            lp.screenBrightness = Math.max(0.01f, restoreB / 255.0f);
         }
         getWindow().setAttributes(lp);
         applyImmersiveMode();
+        updateProximityGestureState();
     }
 
     // ===== ZERO-ADB-POLLING TELEMETRY PUSH (EVERY 6s TO PC HUB) =====
@@ -2689,7 +3586,7 @@ public class MainActivity extends Activity {
                     try {
                         pushPhoneReportOnce();
                     } catch (Exception ignored) {}
-                    try { Thread.sleep(4000); } catch (InterruptedException ignored) {}
+                    try { Thread.sleep(5000); } catch (InterruptedException ignored) {}
                 }
             }
         }, "PcHubTelemetryPush");
@@ -2736,9 +3633,9 @@ public class MainActivity extends Activity {
         int bright = lastKnownBrightness;
         if (bright < 2) {
             try {
-                bright = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 110);
+                bright = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, DEFAULT_BRIGHTNESS);
             } catch (Exception ignored) {
-                bright = 110;
+                bright = DEFAULT_BRIGHTNESS;
             }
         }
         boolean land = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
@@ -2762,34 +3659,97 @@ public class MainActivity extends Activity {
 
     private void applyBrownoutShield(final int voltMv, final float tempC, final int cap) {
         if (voltMv <= 0) return;
-        final boolean emergency = (voltMv < 3560) || (tempC >= 43.0f);
-        final boolean caution = (voltMv < 3680) || (tempC >= 40.5f) || (cap > 0 && cap <= 72);
-        if (!emergency && !caution) return;
+        // 4-Tier Anti-Brownout Shield for degraded 2016 SM-G5700 battery (sustains 50% brightness):
+        //   Tier 4 Emergency (< 3.50V or >= 44.0C): drop brightness to 35% floor + stop stream & cam
+        //   Tier 3 Protect   (< 3.58V or >= 42.5C): pause Phone Cam (0 mA) -> STK3013 (<1 mA), keep 50% brightness
+        //   Tier 2 Eco-Cap   (< 3.68V or >= 41.0C): cap Phone Cam to (7000,7000) 7 FPS, keep 50% brightness
+        //   Tier 1 Recovered (>= 3.74V and < 39.5C): restore full 15 FPS awake & auto-resume cam if shield paused it
+        final boolean tier4Emergency = (voltMv < 3500) || (tempC >= 44.0f);
+        final boolean tier3StopCam = (voltMv < 3580) || (tempC >= 42.5f);
+        final boolean tier2EcoCap = (voltMv < 3680) || (tempC >= 41.0f);
+        final boolean tier1Recovered = (voltMv >= 3740) && (tempC < 39.5f);
+
+        if (!tier4Emergency && !tier3StopCam && !tier2EcoCap
+            && !(tier1Recovered && (shieldDimmedBrightness || shieldEcoPausedCam))) {
+            if (phoneCamStreamer != null && tier1Recovered) {
+                phoneCamStreamer.setEcoPowerCap(false);
+            }
+            return;
+        }
 
         uiHandler.post(new Runnable() {
             @Override public void run() {
                 if (standbyOverlay != null && standbyOverlay.getVisibility() == View.VISIBLE) return;
-                int safeCap = emergency ? 38 : 72;
-                int curB = lastKnownBrightness >= 2 ? lastKnownBrightness : 100;
-                if (curB > safeCap) {
-                    lastKnownBrightness = safeCap;
-                    WindowManager.LayoutParams lp = getWindow().getAttributes();
-                    lp.screenBrightness = Math.max(0.05f, safeCap / 255.0f);
-                    getWindow().setAttributes(lp);
+
+                // Tier 3 / 4: cut Phone Camera (~150-220 mA) BEFORE ever touching 50% brightness!
+                if ((tier4Emergency || tier3StopCam) && gestureMode == GESTURE_CAMERA
+                    && phoneCamStreamer != null && phoneCamStreamer.isRunning()) {
+                    shieldEcoPausedCam = true;
+                    gestureMode = GESTURE_ECO_PROX;
+                    phoneCamStreamer.stopAsync();
+                    updateTikTokProxBtnStyle();
+                    updateProximityGestureState();
+                    showShieldNotice(String.format(java.util.Locale.US,
+                        "⚡ Bảo vệ pin (%.2fV • %.1f°C) — tạm tắt Cam cử chỉ, giữ STK3013 (<1mA) & sáng 50%%",
+                        voltMv / 1000.0f, tempC));
+                } else if (tier2EcoCap && phoneCamStreamer != null) {
+                    // Tier 2: cap Phone Cam hardware clock to 7 FPS while keeping 50% brightness!
+                    phoneCamStreamer.setEcoPowerCap(true);
+                } else if (tier1Recovered) {
+                    if (phoneCamStreamer != null) {
+                        phoneCamStreamer.setEcoPowerCap(false);
+                    }
+                    if (shieldEcoPausedCam && gestureMode == GESTURE_ECO_PROX) {
+                        shieldEcoPausedCam = false;
+                        gestureMode = GESTURE_CAMERA;
+                        updateTikTokProxBtnStyle();
+                        updateProximityGestureState();
+                        showShieldNotice(String.format(java.util.Locale.US,
+                            "✓ Pin ổn định (%.2fV • %.1f°C) — tự bật lại Camera cử chỉ!",
+                            voltMv / 1000.0f, tempC));
+                    }
                 }
-                if (emergency) {
+
+                if (tier4Emergency) {
+                    int safeCap = 88; // ~35% readable emergency floor (never pitch-dark!)
+                    int curB = lastKnownBrightness >= 2 ? lastKnownBrightness : DEFAULT_BRIGHTNESS;
+                    if (curB > safeCap) {
+                        lastKnownBrightness = safeCap;
+                        shieldDimmedBrightness = true;
+                        WindowManager.LayoutParams lp = getWindow().getAttributes();
+                        lp.screenBrightness = Math.max(0.05f, safeCap / 255.0f);
+                        getWindow().setAttributes(lp);
+                    }
                     closeEmbeddedCamera();
                     if (tiktokStreamRunning) {
                         stopTikTokPcStream(false);
                         if (zone3Page == 1) switchZone3Page(0, 1);
                     }
                     showShieldNotice(String.format(java.util.Locale.US,
-                        "⚡ Bảo vệ chống sập nguồn (%.2fV • %.1f°C) — đã tự hạ sáng & tạm ngắt stream",
+                        "⚡ Bảo vệ chống sập nguồn (%.2fV • %.1f°C) — đã tạm giảm sáng & ngắt stream",
                         voltMv / 1000.0f, tempC));
-                } else {
+                } else if (tier3StopCam) {
+                    // Hold 50% (128/255) ceiling: never dim below 50% on Tier 3 dip
+                    int safeCap = DEFAULT_BRIGHTNESS;
+                    int curB = lastKnownBrightness >= 2 ? lastKnownBrightness : DEFAULT_BRIGHTNESS;
+                    if (curB > safeCap) {
+                        lastKnownBrightness = safeCap;
+                        shieldDimmedBrightness = true;
+                        WindowManager.LayoutParams lp = getWindow().getAttributes();
+                        lp.screenBrightness = Math.max(0.05f, safeCap / 255.0f);
+                        getWindow().setAttributes(lp);
+                    }
                     if (zone3Page != 1 && tiktokStreamRunning) {
                         stopTikTokPcStream(false);
                     }
+                } else if (tier1Recovered && shieldDimmedBrightness) {
+                    // Auto-recover user's target brightness (default 50%) once voltage & temp stabilize
+                    int restoreB = Math.max(DEFAULT_BRIGHTNESS, Math.min(255, userTargetBrightness));
+                    shieldDimmedBrightness = false;
+                    lastKnownBrightness = restoreB;
+                    WindowManager.LayoutParams lp = getWindow().getAttributes();
+                    lp.screenBrightness = Math.max(0.05f, restoreB / 255.0f);
+                    getWindow().setAttributes(lp);
                 }
             }
         });
@@ -2914,6 +3874,12 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (proximityEngine != null) {
+            proximityEngine.stop();
+        }
+        if (phoneCamStreamer != null) {
+            phoneCamStreamer.stopBlocking();
+        }
         stopTikTokPcStream(false);
         if (cameraHandler != null) {
             cameraHandler.removeCallbacksAndMessages(null);
@@ -2924,6 +3890,9 @@ public class MainActivity extends Activity {
         }
         if (webApp != null) {
             try { webApp.onPause(); } catch (Exception ignored) {}
+        }
+        if (webGoogle != null) {
+            try { webGoogle.onPause(); } catch (Exception ignored) {}
         }
         super.onPause();
     }
@@ -2938,12 +3907,16 @@ public class MainActivity extends Activity {
         if (webApp != null && zone3Page == 0) {
             try { webApp.onResume(); } catch (Exception ignored) {}
         }
+        if (webGoogle != null && zone3Page == 2) {
+            try { webGoogle.onResume(); } catch (Exception ignored) {}
+        }
         if (zone3Page == 1 && !cameraVisible) {
             startTikTokPcStream(false);
         }
         if (cameraVisible && cameraTexture != null && cameraTexture.isAvailable()) {
             postCameraOpen(cameraTexture.getSurfaceTexture());
         }
+        updateProximityGestureState();
     }
 
     @Override
@@ -3002,6 +3975,14 @@ public class MainActivity extends Activity {
             try { ks.close(); } catch (Exception ignored) {}
             activeKvmSocket = null;
         }
+        if (proximityEngine != null) {
+            proximityEngine.stop();
+            proximityEngine = null;
+        }
+        if (phoneCamStreamer != null) {
+            phoneCamStreamer.destroy();
+            phoneCamStreamer = null;
+        }
         stopTikTokPcStream(false);
         if (cameraHandler != null) {
             cameraHandler.removeCallbacksAndMessages(null);
@@ -3028,6 +4009,8 @@ public class MainActivity extends Activity {
         webHub = null;
         destroyWebViewSafe(webApp);
         webApp = null;
+        destroyWebViewSafe(webGoogle);
+        webGoogle = null;
         super.onDestroy();
     }
 }

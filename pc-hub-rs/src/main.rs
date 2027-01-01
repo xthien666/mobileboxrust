@@ -2,6 +2,7 @@
 
 mod audio;
 mod clipboard;
+mod gesture_v2;
 mod gpu;
 mod ime_hook;
 mod kvm_bridge;
@@ -17,6 +18,7 @@ mod win_ctrl;
 
 use audio::{AudioController, AudioState};
 use chrono::{Datelike, Local};
+use gesture_v2::GestureV2Bridge;
 use gpu::{GpuInfo, GpuMonitor};
 use phone::{PhoneBridge, PhonePower};
 use routes::{build_router, load_config, AppState};
@@ -282,6 +284,20 @@ async fn main() {
 
     let tiktok = TikTokStreamer::new(data_dir.clone(), port, ws_token.clone());
     let tiktok_audio = TikTokAudioStreamer::new(tiktok.clone());
+    let gesture_v2 = GestureV2Bridge::new(
+        base_dir.clone(),
+        data_dir.clone(),
+        initial_cfg.gesture_invert_vertical,
+        initial_cfg.gesture_source.clone(),
+    );
+    if initial_cfg.gesture_v2_enabled {
+        if initial_cfg.gesture_source == "pc_webcam" {
+            let _ = gesture_v2.start();
+        } else {
+            gesture_v2.arm_phone_cam();
+        }
+    }
+    let gesture_v2_shutdown = gesture_v2.clone();
 
     let state = AppState {
         metrics_rx,
@@ -289,6 +305,7 @@ async fn main() {
         phone,
         tiktok,
         tiktok_audio,
+        gesture_v2,
         config: Arc::new(Mutex::new(initial_cfg)),
         rate_limiter: PinRateLimiter::new(),
         ws_token,
@@ -316,8 +333,10 @@ async fn main() {
                 shutdown_notify.notified().await;
             })
             .await;
+            gesture_v2_shutdown.stop();
         }
         Err(e) => {
+            gesture_v2_shutdown.stop();
             let _ = std::fs::create_dir_all(base_dir.join("data"));
             let _ = std::fs::write(
                 base_dir.join("data").join("startup_err.log"),

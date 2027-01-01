@@ -188,7 +188,9 @@ fn find_tiktok_hwnd() -> Option<HWND> {
 fn clear_brave_crash_sessions(profile_dir: &PathBuf) {
     let def = profile_dir.join("Default");
     let _ = std::fs::remove_dir_all(def.join("Sessions"));
-    let _ = std::fs::remove_dir_all(def.join("Service Worker").join("ScriptCache"));
+    // Wipe the entire MV3 Service Worker folder (Database + ScriptCache) — keeps Cookies/Login 100% intact
+    // while preventing Brave 159+ ERR_CACHE_MISS / stale ws_token on relaunch!
+    let _ = std::fs::remove_dir_all(def.join("Service Worker"));
     for name in ["Current Session", "Current Tabs", "Last Session", "Last Tabs"] {
         let _ = std::fs::remove_file(def.join(name));
     }
@@ -433,7 +435,7 @@ impl TikTokStreamer {
                         "--disable-backgrounding-occluded-windows",
                         "--disable-renderer-backgrounding",
                         "--disable-background-timer-throttling",
-                        "--disable-features=CalculateNativeWinOcclusion,UseEcoQoSForBackgroundProcess,BraveP3A,BraveLocalhostAccessPermission",
+                        "--disable-features=CalculateNativeWinOcclusion,UseEcoQoSForBackgroundProcess,BraveP3A,BraveLocalhostAccessPermission,DisableLoadExtensionCommandLineSwitch",
                         &ext_arg,
                         &user_data_arg,
                     ])

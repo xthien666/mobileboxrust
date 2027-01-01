@@ -4,11 +4,14 @@ use std::net::TcpStream;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const DEFAULT_PHONE_BRIGHTNESS: u8 = 128; // 50% sustained readability
+static LAST_OFFLINE_RECONNECT_MS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct PhonePower {
@@ -140,7 +143,7 @@ impl PhoneBridge {
         init.screen_w = 1280;
         init.screen_h = 720;
         init.landscape = true;
-        init.brightness = 110;
+        init.brightness = DEFAULT_PHONE_BRIGHTNESS;
         init.volume = 60;
         init.usb_max_ma = 500;
         init.scrcpy_available = scrcpy_path.is_some();
@@ -151,7 +154,7 @@ impl PhoneBridge {
             frame_cache: Arc::new(Mutex::new(None)),
             last_usb_serial: Arc::new(Mutex::new(String::new())),
             last_push_ms: Arc::new(Mutex::new(0)),
-            saved_brightness: Arc::new(Mutex::new(110)),
+            saved_brightness: Arc::new(Mutex::new(DEFAULT_PHONE_BRIGHTNESS)),
             port,
         }
     }
@@ -214,8 +217,8 @@ impl PhoneBridge {
         let rev = format!("tcp:{}", self.port);
         let _ = self.adb_run(&["-s", serial, "reverse", &rev, &rev]);
         let _ = self.adb_run(&["-s", serial, "reverse", "tcp:8766", "tcp:8766"]);
-        // 24/7 Anti-Brownout Safe Profile (no root): cap CPU spikes via low_power=1 (1.09GHz),
-        // kill animations/GPS/background bloat, keep cool ~30% brightness so degraded battery stays >3.85V on 500mA PC USB!
+        // 24/7 Anti-Brownout 50% Brightness Profile (no root): trim hidden background radio/LED/haptic/CPU
+        // drains (~60-120mA saved) so screen stays comfortably at 50% (128/255) on 500mA PC USB!
         let _ = self.adb_run(&[
             "-s",
             serial,
@@ -223,12 +226,24 @@ impl PhoneBridge {
             "settings put global stay_on_while_plugged_in 7; \
              settings put global low_power 1; \
              settings put global low_power_sticky 1; \
+             settings put global restricted_device_performance '1, 1'; \
              settings put global window_animation_scale 0; \
              settings put global transition_animation_scale 0; \
              settings put global animator_duration_scale 0; \
              settings put secure location_mode 0; \
+             settings put global assisted_gps_enabled 0; \
+             settings put global bluetooth_on 0; \
+             settings put global wifi_scan_always_enabled 0; \
+             settings put system nearby_scanning_enabled 0; \
+             settings put system vibrate_when_ringing 0; \
+             settings put system haptic_feedback_enabled 0; \
+             settings put system sound_effects_enabled 0; \
+             settings put system led_indicator_charing 0; \
+             settings put system led_indicator_low_battery 0; \
+             settings put system high_brightness_mode_user_enable 0; \
+             svc data disable; \
              settings put system screen_brightness_mode 0; \
-             settings put system screen_brightness 75; \
+             settings put system screen_brightness 128; \
              am kill-all; \
              am force-stop com.tencent.mm; \
              am force-stop com.baidu.searchbox; \
@@ -292,7 +307,7 @@ impl PhoneBridge {
     }
 
     pub fn enter_standby_dim(&self) {
-        let cur_b = self.state.lock().map(|s| s.brightness).unwrap_or(110);
+        let cur_b = self.state.lock().map(|s| s.brightness).unwrap_or(DEFAULT_PHONE_BRIGHTNESS);
         if cur_b > 5 {
             if let Ok(mut sb) = self.saved_brightness.lock() {
                 *sb = cur_b;
@@ -306,7 +321,12 @@ impl PhoneBridge {
     }
 
     pub fn exit_standby_dim(&self) {
-        let restore_b = self.saved_brightness.lock().map(|b| *b).unwrap_or(110).max(20);
+        let restore_b = self
+            .saved_brightness
+            .lock()
+            .map(|b| *b)
+            .unwrap_or(DEFAULT_PHONE_BRIGHTNESS)
+            .max(DEFAULT_PHONE_BRIGHTNESS);
         if let Ok(mut st) = self.state.lock() {
             st.standby = false;
         }
@@ -395,12 +415,23 @@ impl PhoneBridge {
                 st.serial.clear();
             }
             if has_offline {
-                // Auto-heal ADB "offline" after phone/PC reboot without physically unplugging USB!
-                let me = self.clone();
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_secs(2));
-                    let _ = me.adb_run(&["reconnect", "offline"]);
-                });
+                // Debounced auto-heal (at most once / 15s, after 5s grace so RSA handshake is never interrupted!)
+                let now = now_epoch_ms();
+                let prev = LAST_OFFLINE_RECONNECT_MS.load(Ordering::Relaxed);
+                if now.saturating_sub(prev) >= 15_000
+                    && LAST_OFFLINE_RECONNECT_MS
+                        .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let me = self.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_secs(5));
+                        let out = me.adb_out(&["devices"]).unwrap_or_default();
+                        if out.contains("\toffline") && !out.contains("\tdevice") {
+                            let _ = me.adb_run(&["reconnect", "offline"]);
+                        }
+                    });
+                }
             }
             return;
         }
